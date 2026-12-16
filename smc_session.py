@@ -33,7 +33,7 @@ import os
 import re
 import time
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 import requests
@@ -65,11 +65,12 @@ class SMCSession:
             'X-Requested-With': 'XMLHttpRequest',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
-            'Accept-Encoding': 'gzip, deflate, br',
+            'Accept-Encoding': 'gzip, deflate',
             'Referer': f'{BASE_URL}/smc/Home/Index',
             'Origin': BASE_URL,
         })
         self.logged_in = False
+        self._details_href: Dict[str, str] = {}     # request number -> '/smc/Requests/Details/<n>?hash=<token>'
         self.death_status_cache: Dict[str, Tuple[str, Optional[str]]] = {}
 
     # ---------------------------------------------------------------
@@ -107,6 +108,48 @@ class SMCSession:
         except Exception as e:
             logging.error(f"Login error: {e}")
             return False
+
+    # ---------------------------------------------------------------
+    # Request Details page URL
+    # ---------------------------------------------------------------
+    # Since Dec 2026 SMC only serves /smc/Requests/Details/<n> when the link carries the per-request token the
+    # request list prints next to every row:  /smc/Requests/Details/<n>?hash=<64 hex>.  A bare /Details/<n> is no
+    # longer the Details page, so every caller must build the URL through request_details_url().
+    def remember_details_href(self, request_number: str, href: Optional[str]) -> None:
+        if request_number and href and "hash=" in href:
+            self._details_href[str(request_number)] = href
+
+    def request_details_url(self, request_number: str) -> str:
+        """Details URL with its hash. Uses the link already seen on a request list; otherwise asks the list for
+        exactly this request (the list accepts requestId) and reads the link from the row."""
+        num = str(request_number).strip()
+        href = self._details_href.get(num)
+        if not href:
+            try:
+                today = datetime.now()
+                frm = (today - timedelta(days=800)).strftime("%m-%d-%Y")
+                to = (today + timedelta(days=1)).strftime("%m-%d-%Y")
+                resp = self.session.post(
+                    f"{BASE_URL}/smc/Requests/GetRequests",
+                    data={"requestId": num, "nationalId": "", "REQUESTIMPORTANCEID": "", "TreatmentProcdId": "",
+                          "patientName": "", "fromDate": frm, "toDate": to, "recommendHosId": "", "statusId": "",
+                          "cancerCase": "false", "source": "", "page": "1"},
+                    headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                             "Referer": f"{BASE_URL}/smc/Requests"},
+                    timeout=30)
+                resp.encoding = "utf-8"
+                soup = BeautifulSoup(resp.text, "html.parser")
+                for a in soup.find_all("a", href=re.compile(rf"/Requests/Details/{re.escape(num)}\b")):
+                    if "hash=" in a.get("href", ""):
+                        href = a["href"]
+                        self._details_href[num] = href
+                        break
+            except Exception as e:
+                logging.warning(f"Could not look up the Details link of request {num}: {e}")
+        if not href:
+            logging.warning(f"No hash link found for request {num} - falling back to the bare Details URL")
+            return f"{BASE_URL}/smc/Requests/Details/{num}"
+        return href if href.startswith("http") else f"{BASE_URL}{href}"
 
     # ---------------------------------------------------------------
     # Decree list / details / death status

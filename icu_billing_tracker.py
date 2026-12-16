@@ -553,7 +553,9 @@ def parse_request_list(html: str) -> List[dict]:
         num = digits(tds[0].get_text(strip=True))
         if not num:
             continue
+        link = tds[0].find("a", href=True) or tr.find("a", href=re.compile(r"/Requests/Details/"))
         rows.append({"request_number": num,
+                     "details_href": link["href"] if link is not None else None,      # carries ?hash=... (required since Dec 2026)
                      "request_date": to_date(tds[2].get_text(strip=True)),
                      "status_text": re.sub(r"\s+", " ", tds[6].get_text(" ", strip=True))})
     return rows
@@ -794,6 +796,8 @@ def fetch_request_list(sess, nid: str, from_d: date, to_d: date, proc_id: str = 
         for g in fresh:
             seen.add(g["request_number"])
             rows.append(g)
+            if hasattr(sess, "remember_details_href"):
+                sess.remember_details_href(g["request_number"], g.get("details_href"))
         time.sleep(REQUEST_DELAY)
     return rows
 
@@ -817,11 +821,73 @@ def fetch_icu_request_list(sess, nid: str, from_d: date, to_d: date, probe: dict
     return full, (set(filt) if full is not None else None)
 
 
+# ---- Details page: tolerant detection + self-diagnosis ---------------------------------------------
+# Markers that only a real request Details page contains. The page used to be accepted ONLY if it had
+# id="requestID"; when SMC changed that page (or served something else) every Details read silently became
+# "not readable" and the whole run was marked FAILED. Any ONE of these now proves it is the Details page,
+# and parse_request_details() already copes with missing pieces.
+_DETAILS_MARKERS = ('id="requestID"', "id='requestID'", "TREATMENTPROCEDUREID", "RecommHospitalName",
+                    "var ICUdata", "sendingSite", "_PrintLetters?RecommIDs")
+DIAG_DIR = os.environ.get("ICU_DIAG_DIR", "diagnostics")
+_DIAG_SAVED = {"n": 0}
+# browser-like navigation headers: a full page GET is not an XHR (the session default sends X-Requested-With)
+_PAGE_HEADERS = {"X-Requested-With": "", "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                 "Upgrade-Insecure-Requests": "1", "Referer": f"{smc.BASE_URL}/smc/Requests"}
+
+
+def looks_like_details(html: str) -> bool:
+    return any(m in (html or "") for m in _DETAILS_MARKERS)
+
+
+def looks_like_login(html: str) -> bool:
+    low = (html or "").lower()
+    return 'type="password"' in low or "type='password'" in low or ("name=\"username\"" in low and "password" in low)
+
+
+def diag_page(resp, label: str):
+    """Say WHAT SMC returned instead of the Details page (status, final URL, title, size, first text) and keep the
+    first few raw pages as files (the workflow uploads ./diagnostics as an artifact)."""
+    try:
+        txt = resp.text or ""
+        title = re.search(r"<title[^>]*>(.*?)</title>", txt, re.S | re.I)
+        body = re.sub(r"\s+", " ", re.sub(r"<(script|style).*?</\1>", " ", txt, flags=re.S | re.I))
+        body = re.sub(r"<[^>]+>", " ", body)
+        body = re.sub(r"\s+", " ", body).strip()
+        log.warning(f"[diag] {label}: HTTP {resp.status_code} final_url={resp.url.replace(smc.BASE_URL, '')} "
+                    f"redirects={[h.status_code for h in resp.history]} len={len(txt)} "
+                    f"content-type={resp.headers.get('Content-Type')} encoding={resp.headers.get('Content-Encoding')} "
+                    f"title={(title.group(1).strip()[:80] if title else None)!r} login_form={looks_like_login(txt)}")
+        log.warning(f"[diag] {label}: text starts: {body[:300]!r}")
+        if _DIAG_SAVED["n"] < 3:
+            _DIAG_SAVED["n"] += 1
+            os.makedirs(DIAG_DIR, exist_ok=True)
+            fn = os.path.join(DIAG_DIR, f"shard{SHARD_INDEX}_{re.sub(r'[^0-9A-Za-z_-]', '_', label)}.html")
+            with open(fn, "w", encoding="utf-8") as fh:
+                fh.write(txt)
+    except Exception as e:                      # diagnostics must never break the run
+        log.warning(f"[diag] could not describe the page: {e}")
+
+
 def fetch_request_details(sess, request_number: str) -> Optional[dict]:
-    resp = smc_request(sess, "GET", f"{smc.BASE_URL}/smc/Requests/Details/{request_number}")
-    if resp is None or 'id="requestID"' not in resp.text:
-        return None
-    return parse_request_details(resp.text)
+    url = sess.request_details_url(request_number)        # ...?hash=<token> : SMC rejects the bare /Details/<n>
+    resp = None
+    for variant, hdrs in (("page", _PAGE_HEADERS), ("session-default", None)):
+        resp = smc_request(sess, "GET", url, **({"headers": hdrs} if hdrs else {}))
+        if resp is None:
+            return None
+        if looks_like_details(resp.text):
+            return parse_request_details(resp.text)
+        if looks_like_login(resp.text) and variant == "page":
+            log.warning(f"request {request_number}: got a login form instead of Details - logging in again")
+            if not sess.login():
+                return None
+            resp = smc_request(sess, "GET", url, **({"headers": hdrs} if hdrs else {}))
+            if resp is not None and looks_like_details(resp.text):
+                return parse_request_details(resp.text)
+        time.sleep(REQUEST_DELAY)
+    if resp is not None:
+        diag_page(resp, f"details_{request_number}")
+    return None
 
 
 def fetch_decree(sess, decree_number: str) -> Optional[dict]:
@@ -1491,6 +1557,14 @@ def report_run(stays, summaries, list_sizes, reqs, today, started) -> int:
 # Offline self-test of the workflow logic
 # =====================================================================
 def _selftest_full():
+    # --- request list rows carry the Details link with its hash ---
+    _row = ('<table id="requestTable"><tr><th>a</th></tr><tr><td><a href="/smc/Requests/Details/68907603?hash=AB12" '
+            'target="_blank">68907603</a></td><td>x</td><td>2026-11-19</td><td>n</td><td>s</td><td>t</td><td>قرار نهائى</td></tr></table>')
+    _pl = parse_request_list(_row)
+    assert _pl and _pl[0]["details_href"].endswith("?hash=AB12"), _pl
+    # --- Details page detection (offline) ---
+    assert looks_like_details('<input id="requestID" value="1">') and looks_like_details("var ICUdata = {}")
+    assert not looks_like_details("<html>Not found</html>") and looks_like_login('<input type="password">')
     D = date
     out = D(2026, 10, 5)                                    # Monday discharge
     base = {"check_out_date": out, "bill_total": 3000.0, "bill_created_on": D(2026, 10, 8)}

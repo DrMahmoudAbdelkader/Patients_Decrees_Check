@@ -325,9 +325,9 @@ _TREATMENT_PLAN_RE = re.compile(
 
 
 def get_treatment_plan(session: smc.SMCSession, request_number: str):
-    url = f"{BASE_URL}/smc/Requests/Details/{request_number}"
+    url = session.request_details_url(request_number)        # needs the ?hash= token
     try:
-        resp = session.session.get(url, timeout=30)
+        resp = session.session.get(url, timeout=30, headers={"X-Requested-With": "", "Referer": f"{BASE_URL}/smc/Requests"})
         resp.encoding = "utf-8"
     except Exception as e:
         logging.error(f"Error fetching request details for {request_number}: {e}")

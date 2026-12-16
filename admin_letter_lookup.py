@@ -117,9 +117,11 @@ def _extract_committee_date(html: str, pipe_text: str) -> str:
 def get_letter_ids_for_request(session: smc.SMCSession, request_number: str) -> List[str]:
     """Same DecreesReadyToSend-style regex the unified script uses, just
     for the _PrintLetters?RecommIDs= links instead of the decree ones."""
-    url = f"{BASE_URL}/smc/Requests/Details/{request_number}"
+    url = session.request_details_url(request_number)        # needs the ?hash= token
     try:
-        resp = session.session.get(url, timeout=30)
+        resp = session.session.get(url, timeout=30, headers={
+            "X-Requested-With": "", "Referer": f"{BASE_URL}/smc/Requests",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"})
         resp.encoding = "utf-8"
     except Exception as e:
         logging.error(f"[admin_letter_lookup] Details fetch failed for {request_number}: {e}")
@@ -134,6 +136,10 @@ def get_letter_ids_for_request(session: smc.SMCSession, request_number: str) -> 
     # Site has been seen ordering these newest-last; caller wants
     # most-recent-first, and lacking a real timestamp per id, the
     # highest id is the newest as they're clearly sequential.
+    if not letter_ids and "RecommHospitalName" not in resp.text and "TREATMENTPROCEDUREID" not in resp.text:
+        logging.warning(f"[admin_letter_lookup] {request_number}: page is not a Details page "
+                        f"(final_url={resp.url.replace(BASE_URL, '')}, len={len(resp.text)}, "
+                        f"starts={re.sub(chr(10), ' ', resp.text[:200])!r})")
     return sorted(letter_ids, key=int, reverse=True)
 
 
