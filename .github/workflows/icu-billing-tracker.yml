@@ -104,3 +104,32 @@ jobs:
           path: diagnostics/
           if-no-files-found: ignore
           retention-days: 7
+
+  recovery:
+    needs: track
+    if: ${{ !cancelled() }}        # one failed shard must not stop receipt verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4 tzdata
+
+      - name: Offline recovery tests
+        run: python -m unittest test_icu_recovery -v
+
+      - name: Decrees and receipts of outdated ICU cases (new + old account)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_USERNAME: ${{ secrets.SMC_USERNAME }}
+          SMC_PASSWORD: ${{ secrets.SMC_PASSWORD }}
+          SMC_USERNAME_OLD: ${{ secrets.SMC_USERNAME_OLD }}
+          SMC_PASSWORD_OLD: ${{ secrets.SMC_PASSWORD_OLD }}
+        run: python icu_recovery_tracker.py
