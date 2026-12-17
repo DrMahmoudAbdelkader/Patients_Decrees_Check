@@ -96,27 +96,37 @@ def parse_decree_text(html: str) -> dict:
             "deceased_on": date(int(died[3]), int(died[2]), int(died[1])).isoformat() if died else None}
 
 
-def parse_receipts(html: str, decree_number: str) -> List[dict]:
+class Receipts(list):
+    """Receipts of one decree; `skipped` describes the rows that could not be read (shape only, no patient data)."""
+    def __init__(self):
+        super().__init__()
+        self.skipped: List[str] = []
+
+
+def parse_receipts(html: str, decree_number: str) -> Receipts:
     soup = BeautifulSoup(html or "", "html.parser")
     table = soup.find("table", {"id": "hospDecreeReceiptTblId"})
     if table is None:
         raise Incomplete("receipt response has no receipt table")
-    out = []
+    out = Receipts()
     for tr in table.find_all("tr", class_="item"):
         td = tr.find_all("td")
         if len(td) < 8:
             raise Incomplete("receipt row layout changed")
         rid, value = icu.digits(_txt(td[0])), icu.to_float(_txt(td[6]))
-        if not rid or value is None:
-            raise Incomplete("receipt row without code or value")
+        st = tr.find("input", class_="STATUSID")
+        code = (st.get("value") if st else "") or ""
+        if not rid or value is None:      # one odd row must not leave the whole patient uninvestigated
+            out.skipped.append(f"code={'yes' if rid else 'EMPTY'} value={'yes' if value is not None else 'EMPTY'} status={code or '-'}")
+            continue
         try:
             when = datetime.strptime(icu.ar2en(_txt(td[2])), "%m/%d/%Y %I:%M:%S %p").replace(tzinfo=CAIRO)
         except ValueError:
-            raise Incomplete("unreadable receipt date")
-        st = tr.find("input", class_="STATUSID")
+            out.skipped.append(f"date unreadable status={code or '-'}")
+            continue
         out.append({"receipt_id": rid, "decree_number": decree_number, "title": _txt(td[1]),
                     "registered_at": when.astimezone(timezone.utc).isoformat(), "value": value,
-                    "status_code": (st.get("value") if st else "") or "", "status_text": _txt(td[3]),
+                    "status_code": code, "status_text": _txt(td[3]),
                     "notes": _txt(td[4]) or None, "claim_no": icu.digits(_txt(td[7])) or None})
     return out
 
@@ -156,8 +166,18 @@ class Portal:
         self.name, self.ok = name, False
         self.sess = smc.SMCSession(username=user, password=password)     # own cookie jar per account
         self.sess._portal = name
-        if user and password:
+        self.login()
+
+    def login(self) -> bool:
+        """Many runners log in to the same account at once, so a refused login is retried."""
+        if not (self.sess.username and self.sess.password):
+            return False
+        for attempt in range(3):
             self.ok = self.sess.login()
+            if self.ok:
+                break
+            time.sleep(10 * (attempt + 1))
+        return self.ok
 
     def call(self, method: str, path: str, **kw) -> str:
         for attempt in (1, 2):
@@ -229,17 +249,22 @@ def scan_patient(nid: str, portals: List[Portal], stored: Dict[str, dict]):
         if d["unreachable"]:
             d["receipts_total"] = d["reconcile_diff"] = None     # nothing can be read, nothing to reconcile
             continue                                              # not in `complete`: stored receipts stay as they were
-        per, good = {}, True
+        per, good, skipped = {}, True, []
         for name in (n for n in d["portals"] if n not in dead_in[num]):
             p = by_name[name]
             try:
                 per[name] = p.receipts(num)
-                old = stored.get(num) or {}
-                if not (old.get("description") or d.get("description")):
-                    d.update(p.text(num))
+                skipped += [f"{name}: {x}" for x in getattr(per[name], "skipped", [])]
             except Incomplete as e:
                 good, ok[name] = False, False
                 errors.append(f"{name}: decree {num}: {e}")
+                continue
+            if (stored.get(num) or {}).get("description") or d.get("description"):
+                continue
+            try:
+                d.update(p.text(num))
+            except Incomplete as e:      # description only: it must not leave the whole patient "not investigated"
+                log.warning(f"{name}: decree {num}: description not read: {e}")
         merged = merge_portals(per, "receipt_id", ("value", "status_code"))
         receipts.update(merged)
         # balance only comparable / removals only trustworthy when every account that knows the decree answered
@@ -248,6 +273,13 @@ def scan_patient(nid: str, portals: List[Portal], stored: Dict[str, dict]):
             d["receipts_total"] = round(sum(r["value"] for r in merged.values()
                                             if not r["status_code"].upper().startswith("R")), 2)
             d["reconcile_diff"] = reconcile_diff(d["decree_value"], d["value_left"], list(merged.values()))
+            if skipped:
+                log.warning(f"decree {num}: unreadable receipt row(s): {'; '.join(skipped)}")
+                # the readable receipts explain the whole balance -> the odd row holds no money. Otherwise flag the decree
+                # and do not treat its receipt list as complete (stored receipts are never marked removed).
+                if d["reconcile_diff"] != 0:
+                    complete.discard(num)
+                    d["portal_conflict"] = "صف فاتورة غير مقروء على الموقع - راجع القرار يدوياً"
     return decrees, receipts, ok, complete, errors
 
 
@@ -305,22 +337,44 @@ def main() -> int:
                Portal("old", os.environ.get("SMC_USERNAME_OLD", ""), os.environ.get("SMC_PASSWORD_OLD", ""))]
     for p in portals:
         log.info(f"{p.name} account login: {'OK' if p.ok else 'FAILED'}")
-    failed = 0
-    for i, nid in enumerate(nids, 1):          # each patient is saved on its own: an interrupted run just resumes
+    def read(nid: str, label: str):
+        """-> (errors, crashed)"""
         try:
             stored = {r["decree_number"]: r for r in sb.fetch_all(
                 "icu_patient_decrees", "decree_number,description,portals,unreachable_since",
                 f"patient_nid=eq.{nid}&order=decree_number")}
             decrees, receipts, ok, complete, errors = scan_patient(nid, portals, stored)
             persist(sb, nid, decrees, receipts, ok, complete, errors, stored)
-            failed += bool(errors)
-            log.info(f"{i}/{len(nids)} {icu._mask(nid)}: {len(decrees)} decree(s), {len(receipts)} receipt(s)"
+            log.info(f"{label} {icu._mask(nid)}: {len(decrees)} decree(s), {len(receipts)} receipt(s)"
                      + (f" | INCOMPLETE: {'; '.join(errors)}" if errors else ""))
+            return errors, False
         except Exception as e:
-            failed += 1
-            log.error(f"{i}/{len(nids)} {icu._mask(nid)}: {type(e).__name__}: {str(e).replace(nid, icu._mask(nid))[:300]}")
-    log.info(f"done{f' (shard {index + 1}/{total})' if total > 1 else ''}: {len(nids)} patient(s), {failed} incomplete")
-    return 1 if failed == len(nids) else 0
+            msg = f"{type(e).__name__}: {str(e).replace(nid, icu._mask(nid))[:300]}"
+            log.error(f"{label} {icu._mask(nid)}: {msg}")
+            return [msg], True
+
+    results = {nid: read(nid, f"{i}/{len(nids)}") for i, nid in enumerate(nids, 1)}   # saved one by one
+    retry = [n for n, (errors, _) in results.items() if errors]
+    if retry:                      # one more pass: most failures are a busy portal or a refused login
+        log.info(f"retrying {len(retry)} incomplete patient(s)")
+        time.sleep(30)
+        for p in portals:
+            if not p.ok:
+                p.login()
+        results.update({n: read(n, "retry") for n in retry})
+
+    bad = {n: r for n, r in results.items() if r[0]}
+    reasons: Dict[str, int] = {}
+    for errors, _ in bad.values():
+        for e in errors:
+            key = re.sub(r"\d{4,}", "#", e)[:160]          # no decree / national ids in the run summary
+            reasons[key] = reasons.get(key, 0) + 1
+    for reason, count in sorted(reasons.items(), key=lambda kv: -kv[1])[:8]:
+        print(f"::warning title=ICU recovery incomplete::{count}x {reason}", flush=True)
+    log.info(f"done{f' (shard {index + 1}/{total})' if total > 1 else ''}: {len(nids)} patient(s), {len(bad)} incomplete")
+    # red only when the runner could do nothing at all; incomplete patients are flagged in the app and re-read next run
+    nothing = not any(p.ok for p in portals) or all(crashed for _, crashed in results.values())
+    return 1 if nothing else 0
 
 
 if __name__ == "__main__":

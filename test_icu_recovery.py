@@ -74,6 +74,16 @@ class Tests(unittest.TestCase):
         self.assertTrue(err)
 
 
+class OddRowTests(unittest.TestCase):
+    def test_row_without_code_does_not_fail_the_patient(self):
+        for receipts, clean in ((rc(5, 700) + rc("", 0), True), (rc(5, 100) + rc("", 600), False)):
+            ports = [Fake(n, [D], {"1": receipts}) for n in ("new", "old")]
+            dec, recs, ok, complete, err = t.scan_patient("x", ports, {})
+            self.assertEqual((ok, err, len(recs)), ({"new": True, "old": True}, [], 1))
+            self.assertEqual("1" in complete, clean)
+            self.assertEqual(bool(dec["1"].get("portal_conflict")), not clean)
+
+
 class UnreachableTests(unittest.TestCase):
     def test_search_markup_is_classified(self):
         rows = t.parse_decree_list(search_page((LINK.format(n=111), 111, 1000, 300), (ORANGE.format(n=222), 222, 1000, 1000)))

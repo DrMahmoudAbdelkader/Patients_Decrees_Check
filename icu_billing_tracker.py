@@ -1177,7 +1177,9 @@ def run():
 
     def needs_refresh(s):
         t = track_db.get(s["admission_id"])
-        return not (t and (t.get("manual_status") or t.get("status") == "closed"))
+        # a manual "collected" close can still carry an uncovered balance that the recovery tab analyses: keep its
+        # requests / decrees current (no new delays are recorded for it). "waived" and fully closed stays stay frozen.
+        return not (t and (t.get("manual_status") == "waived" or t.get("status") == "closed"))
 
     refresh = [s for s in stays if needs_refresh(s)]
     stay_errors: Dict[int, List[str]] = {s["admission_id"]: [] for s in stays}
