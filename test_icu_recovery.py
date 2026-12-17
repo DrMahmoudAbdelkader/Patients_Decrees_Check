@@ -10,9 +10,23 @@ def rc(i, value, code="M1", when="11/27/2025 12:59:12 PM"):
             f'<td>{value}</td><td>7</td><input class="STATUSID" value="{code}"></tr>')
 
 
+def search_page(*cells):
+    """DecreesSearch response in the portal's layout; cells = (decree_cell_html, number, value, left)."""
+    rows = "".join(f"<tr><td style=\"background-color:none;\">{c}</td><td>name</td><td>10000000000001</td><td>2025-08-07</td>"
+                   f"<td>نفقة دولة</td><td>{v}</td><td>0</td><td>{left}</td><td>مفتوح</td><td></td><td></td><td></td></tr>"
+                   for c, n, v, left in cells)
+    return f'<table id="requestTable"><tr>{"<th>x</th>" * 12}</tr>{rows}</table>'
+
+
+LINK = '<a href="/smc/DecreeTreatmentProcedure/Create/{n}" target="_blank">{n}</a>'
+ORANGE = ('<span title="القرار المظلل باللون الأصفر لا يمكن تنفيذه لتخطى فترة الصلاحية" '
+          'style="background-color:orange">{n}</span>')
+
+
 class Fake:
     def __init__(self, name, decrees=None, receipts=None, fail=False):
         self.name, self.ok, self._d, self._r, self.fail = name, True, decrees or [], receipts or {}, fail
+        self.receipt_calls = []
 
     def decrees(self, nid):
         if self.fail:
@@ -20,6 +34,7 @@ class Fake:
         return [dict(d) for d in self._d]
 
     def receipts(self, num):
+        self.receipt_calls.append(num)
         return t.parse_receipts(HEAD + self._r.get(num, "") + "</table>", num)
 
     def text(self, num):
@@ -57,6 +72,38 @@ class Tests(unittest.TestCase):
         self.assertEqual(ok, {"new": True, "old": False})
         self.assertNotIn("1", complete)        # nothing may be marked removed
         self.assertTrue(err)
+
+
+class UnreachableTests(unittest.TestCase):
+    def test_search_markup_is_classified(self):
+        rows = t.parse_decree_list(search_page((LINK.format(n=111), 111, 1000, 300), (ORANGE.format(n=222), 222, 1000, 1000)))
+        by = {r["decree_number"]: r for r in rows}
+        self.assertFalse(by["111"]["unreachable"])
+        self.assertTrue(by["222"]["unreachable"])
+        self.assertEqual((by["222"]["unreachable_reason"], by["222"]["value_left"]), ("expired_flag", 1000.0))
+
+    def test_unknown_cell_is_a_failed_read_not_a_guess(self):
+        for cell in ("333", '<span style="color:red">333</span>', LINK.format(n=333) + ORANGE.format(n=333)):
+            with self.assertRaises(t.Incomplete):
+                t.parse_decree_list(search_page((cell, 333, 1, 1)))
+
+    def test_dead_in_every_account_is_never_read_and_never_complete(self):
+        dead = dict(D, decree_number="2", unreachable=True)
+        ports = [Fake(n, [dict(D, unreachable=False), dead], {"1": rc(5, 700)}) for n in ("new", "old")]
+        dec, recs, ok, complete, err = t.scan_patient("x", ports, {"2": {"portals": ["new", "old"]}})
+        self.assertTrue(dec["2"]["unreachable"] and dec["2"]["reconcile_diff"] is None and dec["2"]["receipts_total"] is None)
+        self.assertFalse(dec["1"]["unreachable"])
+        self.assertEqual(complete, {"1"})                       # dead decree: stored receipts are never marked removed
+        self.assertTrue(all(p.receipt_calls == ["1"] for p in ports))   # no request ever made for decree 2
+        self.assertFalse(err)
+
+    def test_one_account_still_links_it_so_it_is_reachable(self):
+        new = Fake("new", [dict(D, unreachable=True)], {"1": rc(5, 700)})
+        old = Fake("old", [dict(D, unreachable=False)], {"1": rc(5, 700)})
+        dec, recs, ok, complete, err = t.scan_patient("x", [new, old], {})
+        self.assertFalse(dec["1"]["unreachable"])
+        self.assertEqual((new.receipt_calls, old.receipt_calls), ([], ["1"]))   # read only through the account that can open it
+        self.assertIn("1", complete)
 
 
 class ShardingTest(unittest.TestCase):

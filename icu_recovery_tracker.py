@@ -8,6 +8,12 @@ For every patient in icu_recovery_cases_v (outdated ICU balance, or has a recove
   2. reads each decree's description and ALL its receipts
   3. stores them (icu_patient_decrees / icu_decree_receipts) and rebuilds the receipt attribution in SQL
 
+UNREACHABLE decrees: SMC marks a decree whose validity period passed with an ORANGE decree number (no link, its page
+answers HTTP 500). Such a decree is stored with unreachable = true (+ reason / since), its page and receipts are never
+requested, its stored receipts are left untouched and its balance is excluded everywhere downstream. If one account flags
+it but the other still lists it as a link, it is reachable (through that account). Reachable-but-expired decrees (link
+present) are ordinary decrees - their balance is read as usual.
+
 READ-ONLY on SMC: only DecreesSearch, the decree page GET and GetHospitalDecreeReceipts.
 UpdateStatusToProcessing (fired by the portal's page script) is never called.
 
@@ -61,7 +67,12 @@ def parse_decree_list(html: str) -> List[dict]:
         num = icu.digits(_txt(td[0]))
         if not num:
             continue
-        out.append({"decree_number": num, "patient_nid": icu.digits(_txt(td[2])),
+        try:
+            state = icu.decree_cell_state(td[0])          # link = reachable, orange span = unreachable, else: error
+        except icu.UnrecognisedDecreeCell as e:
+            raise Incomplete(f"decree {num}: {e}")
+        out.append({"decree_number": num, "unreachable": state["unreachable"], "unreachable_reason": state["reason"],
+                    "patient_nid": icu.digits(_txt(td[2])),
                     "decree_date": icu.to_date(icu.ar2en(_txt(td[3]))), "decree_type": _txt(td[4]),
                     "decree_value": icu.to_float(_txt(td[5])),      # column 6 = original value
                     "value_left": icu.to_float(_txt(td[7])),        # column 8 = remaining
@@ -206,11 +217,20 @@ def scan_patient(nid: str, portals: List[Portal], stored: Dict[str, dict]):
         except Incomplete as e:
             errors.append(f"{p.name}: {e}")
     decrees = merge_portals(lists, "decree_number", ("decree_value", "value_left"))
+    # reachability: an account whose search shows the number as a LINK can still open the decree, so the decree is
+    # unreachable only when every account that lists it flags it (orange, no link)
+    dead_in = {num: {n for n, rows in lists.items() for r in rows if r["decree_number"] == num and r.get("unreachable")}
+               for num in decrees}
     receipts, complete = {}, set()
     by_name = {p.name: p for p in portals}
     for num, d in decrees.items():
+        d["unreachable"] = set(d["portals"]) <= dead_in[num]
+        d["unreachable_reason"] = (icu.UNREACHABLE_REASON if d["unreachable"] else None)
+        if d["unreachable"]:
+            d["receipts_total"] = d["reconcile_diff"] = None     # nothing can be read, nothing to reconcile
+            continue                                              # not in `complete`: stored receipts stay as they were
         per, good = {}, True
-        for name in d["portals"]:
+        for name in (n for n in d["portals"] if n not in dead_in[num]):
             p = by_name[name]
             try:
                 per[name] = p.receipts(num)
@@ -237,7 +257,11 @@ def persist(sb, nid: str, decrees, receipts, ok, complete, errors, stored):
     for num, d in decrees.items():
         row = dict(d, patient_nid=nid, checked_at=now, decree_date=icu.iso(d.get("decree_date")),
                    portals=sorted(set(d["portals"]) | set((stored.get(num) or {}).get("portals") or [])),
-                   portal_conflict=d.get("portal_conflict"))
+                   portal_conflict=d.get("portal_conflict"), unreachable=bool(d.get("unreachable")),
+                   unreachable_reason=d.get("unreachable_reason"), unreachable_checked_at=now,
+                   unreachable_since=((stored.get(num) or {}).get("unreachable_since") or now) if d.get("unreachable") else None)
+        if d.get("unreachable"):
+            row["reconcile_diff"] = None
         if num in complete:
             row["receipts_checked_at"] = now
         rows.append(row)
@@ -285,7 +309,7 @@ def main() -> int:
     for i, nid in enumerate(nids, 1):          # each patient is saved on its own: an interrupted run just resumes
         try:
             stored = {r["decree_number"]: r for r in sb.fetch_all(
-                "icu_patient_decrees", "decree_number,description,portals",
+                "icu_patient_decrees", "decree_number,description,portals,unreachable_since",
                 f"patient_nid=eq.{nid}&order=decree_number")}
             decrees, receipts, ok, complete, errors = scan_patient(nid, portals, stored)
             persist(sb, nid, decrees, receipts, ok, complete, errors, stored)

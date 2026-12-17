@@ -109,7 +109,7 @@ STATS: Dict[str, object] = {}
 def reset_stats():
     STATS.clear()
     STATS.update({"calls": {}, "fails": {}, "fail_samples": [], "details_fetched": 0, "details_unreadable": 0,
-                  "details_budget_exhausted": False, "decree_pages": 0, "receipt_lists": 0, "letters_read": 0,
+                  "details_budget_exhausted": False, "unreachable_decrees": 0, "decree_pages": 0, "receipt_lists": 0, "letters_read": 0,
                   "phase_seconds": {}, "login": {}})
 
 
@@ -326,10 +326,17 @@ def evaluate_stay(stay: dict, requests: List[dict], decrees: Dict[str, dict],
     for d, r in dec_rows:
         dnum = d["decree_number"]
         value = float(d["decree_value"] or 0)
-        alloc = min(value, max(0.0, bill_total - covered)) if bill_total else 0.0
-        covered += alloc
         recs = receipts_by_decree.get(dnum, [])
         left = d.get("value_left")
+        dead = bool(d.get("unreachable"))
+        if dead:
+            # SMC no longer opens this decree: whatever balance it still shows can never be billed, so it neither
+            # covers the bill nor counts as value left. Only the part already billed stays.
+            value, left = effective_decree_value(d, recs), 0.0
+            notes.append(f"decree {dnum} is unreachable on SMC (flagged expired) - its remaining balance "
+                         f"{float(d.get('decree_value') or 0) - value:g} is excluded from coverage")
+        alloc = min(value, max(0.0, bill_total - covered)) if bill_total else 0.0
+        covered += alloc
         if left is not None:
             # SMC's own balance is the truth: billed = decree value - value left (receipt statuses do not matter)
             consumed = max(0.0, min(value, value - float(left)))
@@ -741,6 +748,96 @@ def parse_receipts(html: str, decree_number: str) -> List[dict]:
 
 
 # =====================================================================
+# Unreachable decrees (flagged ORANGE in the DecreesSearch table)
+# =====================================================================
+# SMC colours the decree-number cell orange for the few decrees that passed their validity period. Such a
+# decree can no longer be opened: its number is NOT a link any more (a <span title="...لتخطى فترة الصلاحية"
+# style="background-color:orange">), DecreeTreatmentProcedure/Create/<n> answers HTTP 500 and nothing under it can
+# be billed.  Reachable decrees - open, closed OR expired-but-still-operable - always render the number as
+# <a href=".../DecreeTreatmentProcedure/Create/<n>">.  (Verified against the HAR: 30 reachable rows, all links;
+# the flagged sample: orange span, no link.)
+UNREACHABLE_TITLE_MARK = "لا يمكن تنفيذه"          # part of the span's title text
+UNREACHABLE_REASON = "expired_flag"
+
+
+class UnrecognisedDecreeCell(ValueError):
+    """The decree-number cell is neither a Create link nor the known orange marker -> layout changed."""
+
+
+def decree_cell_state(td) -> dict:
+    """-> {'unreachable': bool, 'reason': str|None}.  Raises UnrecognisedDecreeCell for an unknown layout, so a
+    portal change can never silently include OR exclude a decree."""
+    link = td.find("a", href=re.compile(r"DecreeTreatmentProcedure/Create/", re.I))
+    marked = None
+    for el in td.find_all(True):
+        style = re.sub(r"\s+", "", (el.get("style") or "")).lower()
+        if "background-color:orange" in style or UNREACHABLE_TITLE_MARK in (el.get("title") or ""):
+            marked = el
+            break
+    if marked is not None and link is None:
+        return {"unreachable": True, "reason": UNREACHABLE_REASON}
+    if link is not None and marked is None:
+        return {"unreachable": False, "reason": None}
+    raise UnrecognisedDecreeCell(f"decree number cell has {'both a link and' if link is not None else 'no link and no'} "
+                                 f"the expired marker: {re.sub(chr(10), ' ', str(td))[:160]}")
+
+
+def parse_search_row(html: str, decree_number: str) -> Optional[dict]:
+    """One decree out of a DecreesSearch(decreeID=...) response -> date, value, value left, unreachable flag.
+    None = decree not in the response (or no table).  UnrecognisedDecreeCell propagates."""
+    table = BeautifulSoup(html or "", "html.parser").find("table", {"id": "requestTable"})
+    if table is None:
+        return None
+    for tr in table.find_all("tr")[1:]:
+        td = tr.find_all("td")
+        if len(td) < 10 or digits(td[0].get_text(strip=True)) != decree_number:
+            continue
+        st = decree_cell_state(td[0])
+        return {"decree_number": decree_number, "decree_date": to_date(ar2en(td[3].get_text(strip=True))),
+                "decree_value": to_float(td[5].get_text(strip=True)), "value_left": to_float(td[7].get_text(strip=True)),
+                **st}
+    return None
+
+
+def effective_decree_value(d: dict, recs: List[dict]) -> float:
+    """What an UNREACHABLE decree is still worth: only what was already billed under it.  Its remaining balance can
+    never be billed any more, so it is neither coverage nor 'value left'.  Billed = value - last known value left,
+    else the counted receipts."""
+    value = float(d.get("decree_value") or 0)
+    if d.get("value_left") is not None:
+        used = value - float(d["value_left"])
+    else:
+        used = sum(float(x.get("value") or 0) for x in recs if x.get("counted", True)) or float(d.get("receipts_total") or 0)
+    return round(max(0.0, min(value, used)), 2)
+
+
+def apply_reachability(d: Optional[dict], flag: dict, dnum: str, adm: int, rnum: str) -> Tuple[dict, bool]:
+    """Stamp the reachability result on the cached decree row. -> (row, changed).  The portal's own value_left is
+    kept untouched (audit trail); consumers must skip it while `unreachable` is true.  `changed` is True only when
+    something worth saving changed (flag flipped, or a never-readable decree got its date/value from the search row);
+    unreachable_checked_at alone is refreshed in memory and saved with the next real change."""
+    now = now_iso()
+    dead = bool(flag["unreachable"])
+    d = d or {"decree_number": dnum, "admission_id": adm, "request_number": rnum, "decree_date": None,
+              "decree_value": None, "procedure_text": None, "details_checked_at": None, "receipts_total": 0,
+              "receipts_count": 0, "receipts_checked_at": None}
+    changed = bool(d.get("unreachable")) != dead
+    if dead:
+        for k in ("decree_date", "decree_value", "value_left"):          # the search row is all we can ever read
+            if d.get(k) is None and flag.get(k) is not None:
+                d[k] = flag[k]
+                changed = True
+        if d.get("value_left") is not None and not d.get("value_left_checked_at"):
+            d["value_left_checked_at"] = now
+        d["unreachable_since"] = d.get("unreachable_since") or now
+    else:
+        d["unreachable_since"] = None
+    d["unreachable"], d["unreachable_reason"] = dead, (flag.get("reason") if dead else None)
+    d["unreachable_checked_at"] = now
+    return d, changed
+
+
+# =====================================================================
 # SMC I/O
 # =====================================================================
 def _expired(resp) -> bool:
@@ -893,6 +990,23 @@ def fetch_request_details(sess, request_number: str) -> Optional[dict]:
 def fetch_decree(sess, decree_number: str) -> Optional[dict]:
     resp = smc_request(sess, "GET", f"{smc.BASE_URL}/smc/DecreeTreatmentProcedure/Create/{decree_number}")
     return parse_decree_page(resp.text) if resp is not None else None
+
+
+def fetch_decree_flag(sess, decree_number: str) -> Optional[dict]:
+    """Reachability of one decree from DecreesSearch(decreeID=...). None = could not be determined (portal error, decree
+    not in the default listing, unknown layout) -> the caller behaves exactly as before this check existed."""
+    resp = smc_request(sess, "POST", f"{smc.BASE_URL}/smc/Decrees/DecreesSearch",
+                       data={"decreeID": decree_number, "NationalID": "", "PatientName": "",
+                             "dateFrom": "2018-01-01", "dateTo": today_cairo().isoformat(), "Retrieved": "N",
+                             "decreeStatus": "", "decreeSource": "1", "stoppedDecree": "N", "page": "1"},
+                       headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+    if resp is None:
+        return None
+    try:
+        return parse_search_row(resp.text, decree_number)
+    except UnrecognisedDecreeCell as e:
+        log.warning(f"[reachability] decree {decree_number}: {e} - treated as reachable this run")
+        return None
 
 
 def fetch_receipts(sess, decree_number: str) -> Optional[List[dict]]:
@@ -1087,6 +1201,16 @@ def run():
         log.warning("icu_stay_decrees.value_left column missing - run icu_stay_decrees_value_left.sql "
                     "(value left is read from SMC every run meanwhile, just not stored)")
 
+    # decree reachability (orange flag) is new: run sql/icu_recovery_migration.sql (it adds the columns). Until then the
+    # flag still works in memory for this run, it is just not stored.
+    try:
+        sb.fetch_all(DECREES_TABLE, "unreachable", "limit=1")
+        unreachable_col = True
+    except Exception:
+        unreachable_col = False
+        log.warning("icu_stay_decrees.unreachable column missing - run sql/icu_recovery_migration.sql "
+                    "(unreachable decrees are still excluded this run, just not stored)")
+
     # in-memory fact tables (db rows normalised to python types)
     def norm_req(r):
         r = dict(r)
@@ -1276,6 +1400,23 @@ def run():
             log.info(f"[decree portal] login OK (SMC_USERNAME) - reading {len(wanted)} issued decree(s) + their receipts")
             for adm, dnum, rnum in wanted:
                 d = decs.get(dnum)
+                # --- reachability FIRST: an orange-flagged decree answers HTTP 500 on its page (3 retries + failure stats)
+                flag = fetch_decree_flag(sess_b, dnum)
+                time.sleep(REQUEST_DELAY)
+                if flag is not None:
+                    was_dead = bool(d and d.get("unreachable"))
+                    d, ch = apply_reachability(d, flag, dnum, adm, rnum)
+                    decs[dnum] = d
+                    if ch:
+                        dec_dirty.add(dnum)
+                    if flag["unreachable"]:
+                        STATS["unreachable_decrees"] = STATS.get("unreachable_decrees", 0) + 1
+                        if not was_dead:
+                            log.warning(f"[unreachable decree] {dnum} (#{adm}) is flagged expired on SMC - its page cannot be "
+                                        f"opened; value left {d.get('value_left')} is excluded from coverage")
+                        continue            # nothing else can be read under it; stored receipts stay as they were
+                    if was_dead:
+                        log.info(f"[decree reachable again] {dnum} (#{adm})")
                 incomplete = not d or not d.get("decree_date") or d.get("decree_value") is None
                 if incomplete or REREAD_DECREE_PAGES:
                     STATS["decree_pages"] += 1
@@ -1402,7 +1543,8 @@ def run():
     upsert_uniform(REQUESTS_TABLE, [{k: reqs[n].get(k) for k in req_cols} for n in req_dirty], "request_number")
     dec_cols = ["decree_number", "admission_id", "request_number", "decree_date", "decree_value", "procedure_text",
                 "details_checked_at", "receipts_total", "receipts_count", "receipts_checked_at"] \
-        + (["value_left", "value_left_checked_at"] if value_left_col else [])
+        + (["value_left", "value_left_checked_at"] if value_left_col else []) \
+        + (["unreachable", "unreachable_reason", "unreachable_since", "unreachable_checked_at"] if unreachable_col else [])
     upsert_uniform(DECREES_TABLE, [{k: decs[n].get(k) for k in dec_cols} for n in dec_dirty], "decree_number")
     rec_cols = ["receipt_id", "decree_number", "admission_id", "registered_on", "registered_at_local", "value",
                 "status_code", "status_text", "counted"]
@@ -1505,7 +1647,8 @@ def report_run(stays, summaries, list_sizes, reqs, today, started) -> int:
              f"decree portal: {calls.get('decree', 0)} (failed {fails.get('decree', 0)})")
     log.info(f"  read this run: {STATS['details_fetched']} request Details pages ({STATS['details_unreadable']} unreadable), "
              f"{STATS['letters_read']} admin letters, {STATS['decree_pages']} decree pages, {STATS['receipt_lists']} receipt lists")
-    log.info(f"  SMC procedure filter: {STATS.get('proc_filter')} | details left unread: {STATS.get('details_unread', 0)}")
+    log.info(f"  SMC procedure filter: {STATS.get('proc_filter')} | details left unread: {STATS.get('details_unread', 0)} | "
+             f"unreachable (orange) decrees this run: {STATS.get('unreachable_decrees', 0)}")
     log.info(f"  phase time (s): {STATS['phase_seconds']}  | request cache: {len(reqs)} requests ({len(icu_all)} ICU)")
     if problems:
         for pr in problems:
@@ -1621,6 +1764,36 @@ def _selftest_full():
                        {"2026A": {"decree_number": "2026A", "request_number": "1", "decree_date": D(2026, 10, 12), "decree_value": 3000.0}},
                        {"2026A": [{"receipt_id": "9", "registered_on": D(2026, 10, 13), "value": 3000.0, "counted": False}]}, D(2026, 10, 20))
     assert ev["status"] == "open"
+    # 6b) UNREACHABLE (orange) decree: the 800 left on SMC can never be billed -> only the 200 already billed covers
+    dd = {"decree_number": "2026A", "request_number": "1", "decree_date": D(2026, 10, 12), "decree_value": 1000.0,
+          "value_left": 800.0, "unreachable": True}
+    ev = evaluate_stay(base, [req("1", D(2026, 10, 9), "final", dec="2026A")], {"2026A": dict(dd)}, {}, D(2026, 10, 20))
+    assert ev["covered_value"] == 200.0 and ev["billed_value"] == 200.0 and ev["remaining_to_cover"] == 2800.0, ev
+    assert "bill_under_decree:2026A" not in {b["key"] for b in compute_breaches(ev["obligations"], D(2026, 10, 20))}
+    assert "continuation_request:2026A" in {b["key"] for b in compute_breaches(ev["obligations"], D(2026, 10, 20))}
+    assert any("unreachable" in n for n in ev["notes"]), ev["notes"]
+    ev = evaluate_stay(base, [req("1", D(2026, 10, 9), "final", dec="2026A")], {"2026A": dict(dd, unreachable=False)}, {}, D(2026, 10, 20))
+    assert ev["covered_value"] == 1000.0 and ev["billed_value"] == 200.0, ev          # same decree, reachable: whole 1000 still covers
+    # 6c) reachability markup: reachable (link) vs the orange span; unknown layouts are errors, never a guess
+    _row = '<table id="requestTable"><tr><th>x</th></tr><tr><td style="background-color:none;">%s</td>' + "<td>n</td><td>1</td><td>2025-08-07</td><td>t</td><td>1000</td><td>0</td><td>%s</td><td>مفتوح</td><td></td></tr></table>"
+    ok_cell = '<a href="/smc/DecreeTreatmentProcedure/Create/111" target="_blank">111</a>'
+    bad_cell = '<span title="القرار المظلل باللون الأصفر لا يمكن تنفيذه لتخطى فترة الصلاحية" style="background-color:orange">111</span>'
+    r_ok, r_bad = parse_search_row(_row % (ok_cell, "300"), "111"), parse_search_row(_row % (bad_cell, "1000"), "111")
+    assert r_ok["unreachable"] is False and r_ok["value_left"] == 300.0
+    assert r_bad["unreachable"] is True and r_bad["reason"] == UNREACHABLE_REASON and r_bad["value_left"] == 1000.0
+    assert r_bad["decree_value"] == 1000.0 and r_bad["decree_date"] == D(2025, 8, 7)
+    assert parse_search_row(_row % (ok_cell, "300"), "222") is None
+    for weird, num in (("111", "111"), ('<span style="color:red">111</span>', "111"), (ok_cell + bad_cell, "111111")):
+        try:
+            parse_search_row(_row % (weird, "1"), num); raise AssertionError("must reject " + weird)
+        except UnrecognisedDecreeCell:
+            pass
+    row, ch = apply_reachability(None, r_bad, "111", 5, "9")
+    assert ch and row["unreachable"] and row["decree_value"] == 1000.0 and row["value_left"] == 1000.0 and row["unreachable_since"]
+    row, ch = apply_reachability(row, r_ok, "111", 5, "9")
+    assert ch and not row["unreachable"] and row["unreachable_since"] is None and row["unreachable_reason"] is None
+    assert effective_decree_value({"decree_value": 1000, "value_left": 800}, []) == 200.0
+    assert effective_decree_value({"decree_value": 1000, "value_left": None}, [{"value": 150, "counted": True}, {"value": 99, "counted": False}]) == 150.0
     # 7) cancelled request is always flagged
     ev = evaluate_stay(base, [req("1", D(2026, 10, 9), "cancelled", seen=D(2026, 10, 10))], {}, {}, D(2026, 10, 10))
     assert any(b["stage"] == "cancelled_request" for b in compute_breaches(ev["obligations"], D(2026, 10, 10)))
