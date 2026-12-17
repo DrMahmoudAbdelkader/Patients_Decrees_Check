@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+icu_recovery_tracker.py -- runs after icu_billing_tracker.py.
+
+For every patient in icu_recovery_cases_v (outdated ICU balance, or has a recovery allocation):
+  1. reads the COMPLETE decree list from the new AND the old SMC account (all sources, stopped or not)
+  2. reads each decree's description and ALL its receipts
+  3. stores them (icu_patient_decrees / icu_decree_receipts) and rebuilds the receipt attribution in SQL
+
+READ-ONLY on SMC: only DecreesSearch, the decree page GET and GetHospitalDecreeReceipts.
+UpdateStatusToProcessing (fired by the portal's page script) is never called.
+
+A missing result table is a FAILED read, never an empty history: the portal renders the table even when
+it has no rows. A failed portal never deletes or blanks stored data.
+
+Secrets: SMC_USERNAME / SMC_PASSWORD (new account, existing), SMC_USERNAME_OLD / SMC_PASSWORD_OLD (old account).
+"""
+import logging
+import os
+import re
+import sys
+import time
+from datetime import date, datetime, timezone
+from typing import Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+import requests
+from bs4 import BeautifulSoup
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import smc_session as smc
+import icu_billing_tracker as icu
+
+log = logging.getLogger("icu_recovery")
+CAIRO = ZoneInfo("Africa/Cairo")
+SEARCH_FROM = os.environ.get("RECOVERY_SEARCH_FROM", "2018-01-01")
+MAX_PAGES = 60
+DELAY = 0.3
+FORM = {"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
+
+
+class Incomplete(Exception):
+    """A portal read that cannot be trusted as complete."""
+
+
+def _txt(el) -> str:
+    return re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip() if el is not None else ""
+
+
+# ---------------------------------------------------------------- parsing (tested against the HAR)
+def parse_decree_list(html: str) -> List[dict]:
+    table = BeautifulSoup(html or "", "html.parser").find("table", {"id": "requestTable"})
+    if table is None:
+        raise Incomplete("decree list page has no requestTable")
+    out = []
+    for tr in table.find_all("tr")[1:]:
+        td = tr.find_all("td")
+        if len(td) < 10:
+            continue
+        num = icu.digits(_txt(td[0]))
+        if not num:
+            continue
+        out.append({"decree_number": num, "patient_nid": icu.digits(_txt(td[2])),
+                    "decree_date": icu.to_date(icu.ar2en(_txt(td[3]))), "decree_type": _txt(td[4]),
+                    "decree_value": icu.to_float(_txt(td[5])),      # column 6 = original value
+                    "value_left": icu.to_float(_txt(td[7])),        # column 8 = remaining
+                    "expired_text": _txt(td[8]), "status_text": _txt(td[9])})
+    return out
+
+
+def parse_decree_text(html: str) -> dict:
+    table = BeautifulSoup(html or "", "html.parser").find("table", {"id": "decreeTable"})
+    if table is None:
+        raise Incomplete("decree page has no decreeTable")
+    t = icu.ar2en(_txt(table))
+
+    def grab(label, stop):
+        m = re.search(label + r":\s*(.*?)\s*(?=" + stop + r"|$)", t)
+        return (m.group(1).strip() or None) if m else None
+
+    died = re.search(r"بتاريخ وفاة\s*:\s*(\d{1,2})/(\d{1,2})/(\d{4})", t)
+    return {"duration_text": grab("المدة", "التشخيص:"), "diagnosis": grab("التشخيص", "الإجراء:"),
+            "description": grab("الإجراء", "هذه الحالة"),
+            "deceased_on": date(int(died[3]), int(died[2]), int(died[1])).isoformat() if died else None}
+
+
+def parse_receipts(html: str, decree_number: str) -> List[dict]:
+    soup = BeautifulSoup(html or "", "html.parser")
+    table = soup.find("table", {"id": "hospDecreeReceiptTblId"})
+    if table is None:
+        raise Incomplete("receipt response has no receipt table")
+    out = []
+    for tr in table.find_all("tr", class_="item"):
+        td = tr.find_all("td")
+        if len(td) < 8:
+            raise Incomplete("receipt row layout changed")
+        rid, value = icu.digits(_txt(td[0])), icu.to_float(_txt(td[6]))
+        if not rid or value is None:
+            raise Incomplete("receipt row without code or value")
+        try:
+            when = datetime.strptime(icu.ar2en(_txt(td[2])), "%m/%d/%Y %I:%M:%S %p").replace(tzinfo=CAIRO)
+        except ValueError:
+            raise Incomplete("unreadable receipt date")
+        st = tr.find("input", class_="STATUSID")
+        out.append({"receipt_id": rid, "decree_number": decree_number, "title": _txt(td[1]),
+                    "registered_at": when.astimezone(timezone.utc).isoformat(), "value": value,
+                    "status_code": (st.get("value") if st else "") or "", "status_text": _txt(td[3]),
+                    "notes": _txt(td[4]) or None, "claim_no": icu.digits(_txt(td[7])) or None})
+    return out
+
+
+def reconcile_diff(value, left, receipts) -> Optional[float]:
+    """(original - receipts) - portal balance. 0 = reconciles. Source values are never altered.
+    Seen on SMC: a rejected-and-returned receipt (R00) STILL holds the decree balance, so a gap that equals
+    exactly the rejected receipts also reconciles (they are still never counted as recovered)."""
+    if value is None or left is None:
+        return None
+    rej = sum(r["value"] for r in receipts if r["status_code"].upper().startswith("R"))
+    diff = round(value - sum(r["value"] for r in receipts) + rej - left, 2)
+    return 0.0 if abs(diff - rej) < 0.01 else diff
+
+
+def merge_portals(per_portal: Dict[str, List[dict]], key: str, compare=()) -> Dict[str, dict]:
+    """One row per decree / receipt whatever the number of accounts that list it."""
+    out: Dict[str, dict] = {}
+    for portal, rows in per_portal.items():
+        for r in rows:
+            k = r[key]
+            if k not in out:
+                out[k] = dict(r, portals=[portal])
+                continue
+            have = out[k]
+            if portal not in have["portals"]:
+                have["portals"].append(portal)
+            diff = [c for c in compare if have.get(c) != r.get(c)]
+            if diff:
+                have["portal_conflict"] = f"{portal} differs on {', '.join(diff)}"
+    return out
+
+
+# ---------------------------------------------------------------- portal I/O
+class Portal:
+    def __init__(self, name: str, user: str, password: str):
+        self.name, self.ok = name, False
+        self.sess = smc.SMCSession(username=user, password=password)     # own cookie jar per account
+        self.sess._portal = name
+        if user and password:
+            self.ok = self.sess.login()
+
+    def call(self, method: str, path: str, **kw) -> str:
+        for attempt in (1, 2):
+            resp = icu.smc_request(self.sess, method, f"{smc.BASE_URL}{path}", **kw)
+            if resp is None:
+                raise Incomplete("portal unavailable")
+            if not icu.looks_like_login(resp.text):
+                time.sleep(DELAY)
+                return resp.text
+            if attempt == 1 and not self.sess.login():
+                break
+        raise Incomplete("session expired and re-login failed")
+
+    def decrees(self, nid: str) -> List[dict]:
+        found: Dict[str, dict] = {}
+        # search flags are "show only" filters in the portal UI: every combination is queried and unioned
+        for source in ("1", "2"):
+            for stopped in ("N", "Y"):
+                for retrieved in ("N", "Y"):
+                    seen = set()
+                    for page in range(1, MAX_PAGES + 1):
+                        rows = parse_decree_list(self.call("POST", "/smc/Decrees/DecreesSearch", headers=FORM, data={
+                            "decreeID": "", "NationalID": nid, "PatientName": "", "dateFrom": SEARCH_FROM,
+                            "dateTo": icu.today_cairo().isoformat(), "Retrieved": retrieved, "decreeStatus": "",
+                            "decreeSource": source, "stoppedDecree": stopped, "page": str(page)}))
+                        fresh = [r for r in rows if r["decree_number"] not in seen]
+                        if not fresh:
+                            break
+                        for r in fresh:
+                            if r["patient_nid"] != nid:
+                                raise Incomplete("search returned another patient's decree")
+                            seen.add(r["decree_number"])
+                            found.setdefault(r["decree_number"], dict(r, decree_source=source))
+                    else:
+                        raise Incomplete("page limit reached")
+        return list(found.values())
+
+    def text(self, num: str) -> dict:
+        return parse_decree_text(self.call("GET", f"/smc/DecreeTreatmentProcedure/Create/{num}"))
+
+    def receipts(self, num: str) -> List[dict]:
+        return parse_receipts(self.call("POST", "/smc//HospDecreeReceipts/GetHospitalDecreeReceipts",
+                                        data={"decreeId": num}, headers=FORM), num)
+
+
+# ---------------------------------------------------------------- one patient
+def scan_patient(nid: str, portals: List[Portal], stored: Dict[str, dict]):
+    """-> (decree rows, receipt rows, per-portal ok, decree numbers whose receipts are complete, errors)"""
+    lists, errors, ok = {}, [], {p.name: False for p in portals}
+    for p in portals:
+        if not p.ok:
+            errors.append(f"{p.name}: login failed or credentials missing")
+            continue
+        try:
+            lists[p.name] = p.decrees(nid)
+            ok[p.name] = True
+        except Incomplete as e:
+            errors.append(f"{p.name}: {e}")
+    decrees = merge_portals(lists, "decree_number", ("decree_value", "value_left"))
+    receipts, complete = {}, set()
+    by_name = {p.name: p for p in portals}
+    for num, d in decrees.items():
+        per, good = {}, True
+        for name in d["portals"]:
+            p = by_name[name]
+            try:
+                per[name] = p.receipts(num)
+                old = stored.get(num) or {}
+                if not (old.get("description") or d.get("description")):
+                    d.update(p.text(num))
+            except Incomplete as e:
+                good, ok[name] = False, False
+                errors.append(f"{name}: decree {num}: {e}")
+        merged = merge_portals(per, "receipt_id", ("value", "status_code"))
+        receipts.update(merged)
+        # balance only comparable / removals only trustworthy when every account that knows the decree answered
+        if good and len(d["portals"]) >= len((stored.get(num) or {}).get("portals") or []):
+            complete.add(num)
+            d["receipts_total"] = round(sum(r["value"] for r in merged.values()
+                                            if not r["status_code"].upper().startswith("R")), 2)
+            d["reconcile_diff"] = reconcile_diff(d["decree_value"], d["value_left"], list(merged.values()))
+    return decrees, receipts, ok, complete, errors
+
+
+def persist(sb, nid: str, decrees, receipts, ok, complete, errors, stored):
+    now = icu.now_iso()
+    rows = []
+    for num, d in decrees.items():
+        row = dict(d, patient_nid=nid, checked_at=now, decree_date=icu.iso(d.get("decree_date")),
+                   portals=sorted(set(d["portals"]) | set((stored.get(num) or {}).get("portals") or [])),
+                   portal_conflict=d.get("portal_conflict"))
+        if num in complete:
+            row["receipts_checked_at"] = now
+        rows.append(row)
+    icu.upsert_uniform("icu_patient_decrees", rows, "decree_number")
+    icu.upsert_uniform("icu_decree_receipts",
+                       [dict({k: v for k, v in r.items() if k != "portal_conflict"}, patient_nid=nid,
+                             active=True, removed_at=None, last_seen_at=now) for r in receipts.values()],
+                       "receipt_id")
+    for num in complete:       # receipts that disappeared from a fully-read decree (deleted / replaced on SMC)
+        keep = [r for r, v in receipts.items() if v["decree_number"] == num]
+        flt = f"decree_number=eq.{num}&active=eq.true" + (f"&receipt_id=not.in.({','.join(keep)})" if keep else "")
+        sb.patch("icu_decree_receipts", flt, {"active": False, "removed_at": now})
+    scan = {"patient_nid": nid, "last_attempt_at": now, "new_ok": ok.get("new", False), "old_ok": ok.get("old", False),
+            "note": "; ".join(errors)[:900] or None}
+    if ok.get("new") and ok.get("old"):
+        scan["last_complete_at"] = now
+    icu.upsert_uniform("icu_recovery_scans", [scan], "patient_nid")
+    resp = requests.post(f"{sb.SUPABASE_URL}/rest/v1/rpc/icu_recovery_reconcile", headers=sb._headers(),
+                         json={"p_nid": nid}, timeout=60)
+    if resp.status_code not in (200, 204):
+        raise RuntimeError(f"reconcile failed ({resp.status_code}): {resp.text[:300]}")
+
+
+def main() -> int:
+    import supabase_client as sb
+    nids = sorted({r["patient_nid"] for r in sb.fetch_all("icu_recovery_cases_v", "patient_nid", "order=admission_id")})
+    if not nids:
+        log.info("no recovery cases - nothing to read")
+        return 0
+    portals = [Portal("new", smc.USERNAME, smc.PASSWORD),
+               Portal("old", os.environ.get("SMC_USERNAME_OLD", ""), os.environ.get("SMC_PASSWORD_OLD", ""))]
+    for p in portals:
+        log.info(f"{p.name} account login: {'OK' if p.ok else 'FAILED'}")
+    failed = 0
+    for i, nid in enumerate(nids, 1):          # each patient is saved on its own: an interrupted run just resumes
+        try:
+            stored = {r["decree_number"]: r for r in sb.fetch_all(
+                "icu_patient_decrees", "decree_number,description,portals",
+                f"patient_nid=eq.{nid}&order=decree_number")}
+            decrees, receipts, ok, complete, errors = scan_patient(nid, portals, stored)
+            persist(sb, nid, decrees, receipts, ok, complete, errors, stored)
+            failed += bool(errors)
+            log.info(f"{i}/{len(nids)} {icu._mask(nid)}: {len(decrees)} decree(s), {len(receipts)} receipt(s)"
+                     + (f" | INCOMPLETE: {'; '.join(errors)}" if errors else ""))
+        except Exception as e:
+            failed += 1
+            log.error(f"{i}/{len(nids)} {icu._mask(nid)}: {type(e).__name__}: {str(e).replace(nid, icu._mask(nid))[:300]}")
+    log.info(f"done: {len(nids)} patient(s), {failed} incomplete")
+    return 1 if failed == len(nids) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

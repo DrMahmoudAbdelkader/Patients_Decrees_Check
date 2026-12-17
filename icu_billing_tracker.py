@@ -973,8 +973,10 @@ def attach_bills(stays: List[dict]):
     """Link icu_bills to stays (patient_nid + stay overlap), set bill_* on each stay and the bill's fin. category."""
     import supabase_client as sb
     bills = sb.fetch_all(
-        "icu_bills", "id,bill_number,patient_nid,stay_from,stay_to,grand_total,financial_category_id,created_at,updated_at",
+        "icu_bills", "id,bill_number,patient_nid,stay_from,stay_to,grand_total,financial_category_id,created_at,updated_at,bill_type",
         f"created_at=gte.{TRACK_FROM}")
+    # continuation (استكمال) bills are partial re-claims of an original bill - same rule as the app module
+    bills = [b for b in bills if b.get("bill_type") != "continuation"]
     by_nid: Dict[str, List[dict]] = {}
     for s in stays:
         by_nid.setdefault(s["patient_nid"], []).append(s)
