@@ -564,7 +564,8 @@ def parse_request_list(html: str) -> List[dict]:
         rows.append({"request_number": num,
                      "details_href": link["href"] if link is not None else None,      # carries ?hash=... (required since Dec 2026)
                      "request_date": to_date(tds[2].get_text(strip=True)),
-                     "status_text": re.sub(r"\s+", " ", tds[6].get_text(" ", strip=True))})
+                     "status_text": re.sub(r"\s+", " ", tds[6].get_text(" ", strip=True)),
+                     "list_facility": re.sub(r"\s+", " ", tds[5].get_text(" ", strip=True))})   # treating facility
     return rows
 
 
@@ -587,6 +588,10 @@ def extract_decree_numbers(html: str) -> List[str]:
             if m:
                 found.append(m.group(1))
     return list(dict.fromkeys(found))
+
+
+def counts_as_icu(r: dict) -> bool:
+    return bool(r.get("is_icu") or r.get("_provisional"))
 
 
 def facility_ok(text: Optional[str]) -> bool:
@@ -899,23 +904,20 @@ def fetch_request_list(sess, nid: str, from_d: date, to_d: date, proc_id: str = 
     return rows
 
 
-def fetch_icu_request_list(sess, nid: str, from_d: date, to_d: date, probe: dict):
-    """-> (listing, ids returned by the procedure-filtered query or None).
-    The server-side procedure filter is only trusted after it was cross-checked against Details pages
-    (probe state True); until then the full list is read, so nothing can be hidden by a misbehaving filter."""
-    if probe["state"] is False:
-        return fetch_request_list(sess, nid, from_d, to_d), None
-    filt: Dict[str, dict] = {}
-    for pid in sorted(ICU_PROC_IDS):
-        got = fetch_request_list(sess, nid, from_d, to_d, proc_id=pid)
-        if got is None:
-            return (fetch_request_list(sess, nid, from_d, to_d), None) if probe["state"] is None else (None, None)
-        for g in got:
-            filt[g["request_number"]] = g
-    if probe["state"] is True:
-        return list(filt.values()), set(filt)
+def fetch_icu_request_list(sess, nid: str, from_d: date, to_d: date):
+    """-> (every request of the patient, numbers SMC returns for the ICU procedure filter).
+    The full list is always read; the filtered one is only a hint, so it can never hide a request."""
     full = fetch_request_list(sess, nid, from_d, to_d)
-    return full, (set(filt) if full is not None else None)
+    if full is None:
+        return None, set()
+    rows = {r["request_number"]: r for r in full}
+    filt_ids = set()
+    if ICU_SERVER_PROC_FILTER:
+        for pid in sorted(ICU_PROC_IDS):
+            for g in fetch_request_list(sess, nid, from_d, to_d, proc_id=pid) or []:
+                filt_ids.add(g["request_number"])
+                rows.setdefault(g["request_number"], g)
+    return list(rows.values()), filt_ids
 
 
 # ---- Details page: tolerant detection + self-diagnosis ---------------------------------------------
@@ -1248,7 +1250,6 @@ def run():
         log.info("[requests portal] login OK (SMC_USERNAME_2) - reading request lists + Details pages")
         sess_a.session.get(f"{smc.BASE_URL}/smc/Requests", timeout=30)
         nid_list = sorted({s["patient_nid"] for s in refresh})
-        probe = {"state": None if ICU_SERVER_PROC_FILTER else False, "verified": 0, "tried": 0}
         unread_by_nid: Dict[str, int] = {}
         for n_i, nid in enumerate(nid_list, 1):
             if n_i == 1 or n_i % 10 == 0 or n_i == len(nid_list):
@@ -1258,18 +1259,16 @@ def run():
             ctx = nid_stays.get(nid) or mine
             from_d = min(s["check_in_date"] for s in ctx) - timedelta(days=REQUEST_LOOKBACK_DAYS)
             gate = gate_by_nid.get(nid)
-            listing, filt_ids = fetch_icu_request_list(sess_a, nid, from_d, today + timedelta(days=1), probe)
+            listing, filt_ids = fetch_icu_request_list(sess_a, nid, from_d, today + timedelta(days=1))
             list_sizes[nid] = None if listing is None else len(listing)
             if listing is None:
                 for s in mine:
                     stay_errors[s["admission_id"]].append("request list could not be read")
                 continue
-            seen_nums = []
             for item in listing:
                 num = item["request_number"]
                 if gate and item["request_date"] and item["request_date"] < gate:
                     continue            # filed before the patient's oldest ICU discharge: cannot be the decree request
-                seen_nums.append(num)
                 row = reqs.get(num) or {"request_number": num, "patient_nid": nid, "admission_id": None,
                                         "procid": None, "is_icu": None, "facility": None, "smc_stay_from": None,
                                         "smc_stay_to": None, "decree_number": None, "letter_date": None,
@@ -1330,6 +1329,13 @@ def run():
                         row["letter_text"] = top.get("response_text") or None
                         row["letter_checked"] = True
                         changed = True
+                # Details unreadable / not read yet: the list itself already says enough to not lose the request
+                if row["is_icu"] is None and num in filt_ids and facility_ok(item.get("list_facility")):
+                    row["_provisional"] = True
+                    for s in mine:
+                        stay_errors[s["admission_id"]].append(
+                            f"request {num} ({item['status_text']}) counted from the request list only - "
+                            "Details page not verified")
                 row["last_checked_at"] = now_iso()
                 reqs[num] = row
                 if changed:
@@ -1339,26 +1345,7 @@ def run():
                     stay_errors[s["admission_id"]].append(
                         f"{unread_by_nid[nid]} request(s) after discharge not read yet (Details budget) - "
                         "ICU request lookup incomplete, nothing is reported as 'not found' until it is read")
-            # while probing: the SMC procedure filter is trusted only if it agrees with the Details pages
-            if filt_ids is not None and probe["state"] is None:
-                probe["tried"] += 1
-                known = [n_ for n_ in seen_nums if reqs[n_].get("procid")]
-                if len(known) == len(seen_nums) and len(filt_ids) < len(listing):
-                    icu_by_details = {n_ for n_ in seen_nums if reqs[n_]["procid"] in ICU_PROC_IDS}
-                    after_gate = {n_ for n_ in filt_ids if n_ in set(seen_nums)}
-                    if icu_by_details == after_gate:
-                        probe["verified"] += 1
-                    else:
-                        probe["state"] = False
-                        log.warning("SMC procedure filter disagrees with the Details pages - filter disabled, "
-                                    "reading Details after the discharge date instead")
-                if probe["state"] is None and probe["verified"] >= 3:
-                    probe["state"] = True
-                    log.info("SMC procedure filter verified on 3 patients - ICU request lists are now filtered server-side")
-                elif probe["state"] is None and probe["tried"] >= 10:
-                    probe["state"] = False
-                    log.info("SMC procedure filter could not be verified - using the full request list")
-        STATS["proc_filter"] = probe["state"]
+        STATS["proc_filter"] = ICU_SERVER_PROC_FILTER
         STATS["details_unread"] = sum(unread_by_nid.values())
         if details_budget <= 0:
             STATS["details_budget_exhausted"] = True
@@ -1368,7 +1355,7 @@ def run():
     scope_ids = {s["admission_id"] for s in stays}
     match_notes: Dict[int, List[str]] = {}
     for nid in nids:
-        icu_reqs = [r for r in reqs.values() if r["patient_nid"] == nid and r.get("is_icu")]
+        icu_reqs = [r for r in reqs.values() if r["patient_nid"] == nid and counts_as_icu(r)]
         mapping, notes = match_requests_to_stays(icu_reqs, nid_stays.get(nid, []))
         for num, adm in mapping.items():
             adm = adm if adm in scope_ids else None        # earlier (out-of-scope) periods are not tracked rows
@@ -1474,7 +1461,7 @@ def run():
     summaries: List[dict] = []
     for s in stays:
         adm = s["admission_id"]
-        my_reqs = [r for r in reqs.values() if r.get("admission_id") == adm and r.get("is_icu")]
+        my_reqs = [r for r in reqs.values() if r.get("admission_id") == adm and counts_as_icu(r)]
         my_decs = {k: v for k, v in decs.items() if v.get("admission_id") == adm}
         my_recs: Dict[str, List[dict]] = {}
         for rc in recs.values():
