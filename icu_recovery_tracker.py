@@ -267,6 +267,16 @@ def main() -> int:
     if not nids:
         log.info("no recovery cases - nothing to read")
         return 0
+    # same split as the stay tracker: sorted national ids dealt round-robin, every runner computes the same map,
+    # so each patient is read by exactly one runner (and reconciled under that runner's per-patient lock)
+    total, index = icu.SHARD_TOTAL, icu.SHARD_INDEX
+    if total > 1:
+        all_n = len(nids)
+        nids = [n for n, k in icu.shard_map(nids, total).items() if k == index]
+        nids.sort()
+        log.info(f"shard {index + 1}/{total}: {len(nids)} of {all_n} patient(s) belong to this runner")
+        if not nids:
+            return 0
     portals = [Portal("new", smc.USERNAME, smc.PASSWORD),
                Portal("old", os.environ.get("SMC_USERNAME_OLD", ""), os.environ.get("SMC_PASSWORD_OLD", ""))]
     for p in portals:
@@ -285,7 +295,7 @@ def main() -> int:
         except Exception as e:
             failed += 1
             log.error(f"{i}/{len(nids)} {icu._mask(nid)}: {type(e).__name__}: {str(e).replace(nid, icu._mask(nid))[:300]}")
-    log.info(f"done: {len(nids)} patient(s), {failed} incomplete")
+    log.info(f"done{f' (shard {index + 1}/{total})' if total > 1 else ''}: {len(nids)} patient(s), {failed} incomplete")
     return 1 if failed == len(nids) else 0
 
 

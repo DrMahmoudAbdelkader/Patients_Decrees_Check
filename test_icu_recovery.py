@@ -59,5 +59,16 @@ class Tests(unittest.TestCase):
         self.assertTrue(err)
 
 
+class ShardingTest(unittest.TestCase):
+    def test_every_patient_on_exactly_one_runner(self):
+        import icu_billing_tracker as icu
+        ids = [f"2670226220{n:04d}" for n in range(74)] + ["2670226220" + "0003"]   # duplicate id must not double up
+        for total in (1, 3, 20):
+            m = icu.shard_map(ids, total)
+            self.assertEqual(set(m), set(ids))
+            sizes = [sum(1 for k in m.values() if k == i) for i in range(total)]
+            self.assertLessEqual(max(sizes) - min(sizes), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
