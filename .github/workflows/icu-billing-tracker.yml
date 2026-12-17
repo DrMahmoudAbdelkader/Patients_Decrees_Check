@@ -106,10 +106,15 @@ jobs:
           retention-days: 7
 
   recovery:
-    needs: track
+    needs: [prepare, track]
     if: ${{ !cancelled() }}        # one failed shard must not stop receipt verification
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false             # same shards as the tracker: each runner reads its own patients
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    name: recovery (shard ${{ matrix.shard }})
     steps:
       - uses: actions/checkout@v4
 
@@ -132,4 +137,6 @@ jobs:
           SMC_PASSWORD: ${{ secrets.SMC_PASSWORD }}
           SMC_USERNAME_OLD: ${{ secrets.SMC_USERNAME_OLD }}
           SMC_PASSWORD_OLD: ${{ secrets.SMC_PASSWORD_OLD }}
+          ICU_SHARD_TOTAL: ${{ needs.prepare.outputs.total }}
+          ICU_SHARD_INDEX: ${{ matrix.shard }}
         run: python icu_recovery_tracker.py
