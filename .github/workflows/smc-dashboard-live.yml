@@ -1,0 +1,37 @@
+# Hourly light read of both SMC dashboards -> smc_live_snapshots (feeds the "لوحة SMC المباشرة" module).
+# ~1 minute per run. Skips itself while the big nightly sync is running (never competes for the same SMC accounts).
+name: SMC dashboard live
+on:
+  schedule: [{ cron: '7 * * * *' }]
+  workflow_dispatch: {}
+concurrency: { group: smc-dashboard-live, cancel-in-progress: false }
+permissions: { contents: read, actions: read }
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Skip while the nightly sync runs
+        id: g
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          n=$(gh run list -R "${{ github.repository }}" --workflow sf-receipts-sync.yml --status in_progress --json databaseId --jq length)
+          n2=$(gh run list -R "${{ github.repository }}" --workflow sf-receipts-sync.yml --status queued --json databaseId --jq length)
+          if [ "${n:-0}" != "0" ] || [ "${n2:-0}" != "0" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "sync running - skipped"; fi
+      - uses: actions/checkout@v4
+        if: steps.g.outputs.skip != 'true'
+      - uses: actions/setup-python@v5
+        if: steps.g.outputs.skip != 'true'
+        with: { python-version: '3.11', cache: pip }
+      - if: steps.g.outputs.skip != 'true'
+        run: pip install --quiet requests beautifulsoup4 pandas openpyxl pyxlsb
+      - if: steps.g.outputs.skip != 'true'
+        run: python smc_dashboard_live.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_RECEIPTS_USERNAME: ${{ secrets.SMC_RECEIPTS_USERNAME || secrets.SMC_USERNAME_3 }}
+          SMC_RECEIPTS_PASSWORD: ${{ secrets.SMC_RECEIPTS_PASSWORD || secrets.SMC_PASSWORD_3 }}
+          SMC_OLD_USERNAME: ${{ secrets.SMC_OLD_USERNAME }}
+          SMC_OLD_PASSWORD: ${{ secrets.SMC_OLD_PASSWORD }}
+          SMC_OLD_BASE_URL: ${{ secrets.SMC_OLD_BASE_URL }}
