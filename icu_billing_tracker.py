@@ -27,13 +27,21 @@ TWO SMC LOGINS (GitHub secrets, already set):
 HOW A DECREE REQUEST IS MATCHED TO A STAY (match_requests_to_stays):
   * only requests on procedure 12 filed at the facility whose name contains ICU_FACILITY_KEYWORD
     ("جوستاف") count; every other facility is ignored.
-  * only requests filed on/after the patient's OLDEST ICU discharge are looked at.
-  * ONE ICU period in the admission module: every such request belongs to it - even when the
-    admission date typed on SMC differs (any number of days). The difference is written as a note.
-    No such request -> "not found" (that is the only case it is reported as not found).
-  * SEVERAL periods: the admission dates found on SMC are grouped (+-2 days, +-1 day when two
-    periods are less than 3 days apart) and matched in order: oldest<->oldest, newest<->newest,
-    middle<->middle (best monotonic fit by date distance).
+  * requests filed on/after the patient's OLDEST ICU discharge MINUS A MARGIN are looked at, because the admission /
+    discharge dates saved in the admission module can differ from the ones registered on SMC ("رعاية مصر"):
+        ONE recorded ICU period   -> margin 30 days (ICU_SINGLE_STAY_MARGIN_DAYS)
+        SEVERAL recorded periods  -> margin 10 days (ICU_MULTI_STAY_MARGIN_DAYS)
+    A request filed BEFORE the recorded discharge (inside the margin) is counted only when SMC's own stay agrees with
+    a recorded period: its SMC admission date within the margin of a recorded admission, OR its SMC discharge date
+    within the margin of a recorded discharge. (Without that test an earlier, unrelated ICU stay of the same patient
+    would leak its decrees into this one and overstate the coverage.) Unreadable SMC stay dates -> not counted, with a note.
+  * ONE ICU period in the admission module: every request filed on/after the discharge belongs to it - even when the
+    admission date typed on SMC differs. A stay that SMC registers differently is written as a note
+    ("different registered stay at Care Egypt"). No such request -> "not found" (the only case reported as not found).
+  * SEVERAL periods: the admission dates found on SMC are grouped and matched in order: oldest<->oldest, newest<->newest,
+    middle<->middle (best monotonic fit). Grouping tolerance = the 10-day margin, shrunk so two periods can never merge
+    (at most half the gap between their admissions; 1 day when two periods are less than 3 days apart).
+    A group is compared with a period by its admission date OR its discharge date, whichever fits better.
 
 Everything the module shows comes from this script's evaluate_stay(); the
 module only displays it and writes supervisor overrides (manual_*, excuse_*).
@@ -82,6 +90,8 @@ ICU_FACILITY_KEYWORD = os.environ.get("ICU_FACILITY_KEYWORD", "جوستاف")   
 SMC_DATE_TOLERANCE_DAYS = int(os.environ.get("SMC_DATE_TOLERANCE_DAYS", "2"))          # grouping of SMC admission dates
 SMC_DATE_TOLERANCE_TIGHT_DAYS = int(os.environ.get("SMC_DATE_TOLERANCE_TIGHT_DAYS", "1"))
 TIGHT_GAP_DAYS = int(os.environ.get("TIGHT_GAP_DAYS", "3"))                           # periods closer than this -> tight tolerance
+SINGLE_STAY_MARGIN_DAYS = int(os.environ.get("ICU_SINGLE_STAY_MARGIN_DAYS", "30"))    # one recorded ICU period: SMC dates may differ by up to this
+MULTI_STAY_MARGIN_DAYS = int(os.environ.get("ICU_MULTI_STAY_MARGIN_DAYS", "10"))      # several recorded periods
 ICU_CONTEXT_DAYS = int(os.environ.get("ICU_CONTEXT_DAYS", "30"))                      # earlier ICU periods still counted as periods
 # parallel runners: runner i of N handles only the patients whose national id hashes to i (all stays of a patient stay together)
 SHARD_TOTAL = max(1, int(os.environ.get("ICU_SHARD_TOTAL", "1") or "1"))
@@ -463,6 +473,31 @@ def compute_breaches(obligations: List[dict], today: date) -> List[dict]:
     return out
 
 
+def stay_margin(n_periods: int) -> int:
+    """days by which the dates registered on SMC may differ from the admission module: wide for one stay, narrow for several"""
+    return SINGLE_STAY_MARGIN_DAYS if n_periods <= 1 else MULTI_STAY_MARGIN_DAYS
+
+
+def request_gate(stays: List[dict]) -> Optional[date]:
+    """requests filed before this day are never looked at: the patient's oldest recorded ICU discharge minus the margin"""
+    if not stays:
+        return None
+    return min(s["check_out_date"] for s in stays) - timedelta(days=stay_margin(len(stays)))
+
+
+def cluster_tolerance(ss: List[dict]) -> int:
+    """tolerance for grouping the admission dates SMC holds (several periods): the margin, but never so wide that two periods could merge"""
+    tol = MULTI_STAY_MARGIN_DAYS
+    gaps = [(b_["check_in_date"] - a_["check_in_date"]).days for a_, b_ in zip(ss, ss[1:])]
+    if gaps:
+        tol = min(tol, max(SMC_DATE_TOLERANCE_TIGHT_DAYS, (min(gaps) - 1) // 2))
+    for a_, b_ in zip(ss, ss[1:]):
+        if (b_["check_in_date"] - a_["check_out_date"]).days < TIGHT_GAP_DAYS:
+            tol = min(tol, SMC_DATE_TOLERANCE_TIGHT_DAYS)
+            break
+    return max(tol, SMC_DATE_TOLERANCE_TIGHT_DAYS)
+
+
 def match_requests_to_stays(requests: List[dict], stays: List[dict]) -> Tuple[Dict[str, Optional[int]], Dict[int, List[str]]]:
     """One patient's ICU decree requests (procedure 12, right facility) vs that patient's ICU periods.
     -> ({request_number: admission_id or None}, {admission_id: [notes]}).  See the module docstring."""
@@ -471,36 +506,74 @@ def match_requests_to_stays(requests: List[dict], stays: List[dict]) -> Tuple[Di
     if not stays:
         return result, notes
     ss = sorted(stays, key=lambda s: (s["check_in_date"], s["check_out_date"]))
+    margin = stay_margin(len(ss))
     oldest_out = ss[0]["check_out_date"]
-    cands = [r for r in requests if not r.get("request_date") or r["request_date"] >= oldest_out]
+    gate = request_gate(ss)
+    inside = [r for r in requests if not r.get("request_date") or r["request_date"] >= gate]
 
     def add_note(adm, text):
         if text not in notes.setdefault(adm, []):
             notes[adm].append(text)
 
-    def mismatch_notes(stay, reqs_):
-        by_date: Dict[date, List[str]] = {}
-        for r in reqs_:
-            sf = r.get("smc_stay_from")
-            if sf and sf != stay["check_in_date"]:
-                by_date.setdefault(sf, []).append(r["request_number"])
-        for sf, nums in sorted(by_date.items()):
-            add_note(stay["admission_id"],
-                     f"decree request {', '.join(nums)} was found carrying admission date {sf} while the admission "
-                     f"module carries {stay['check_in_date']} ({abs((sf - stay['check_in_date']).days)} day(s) apart)")
+    def agrees_with_a_period(r) -> Optional[bool]:
+        """True/False: SMC's own stay dates of the request lie within the margin of a recorded period (admission OR discharge); None: unknown"""
+        sf, st = r.get("smc_stay_from"), r.get("smc_stay_to")
+        if not sf and not st:
+            return None
+        m = timedelta(days=margin)
+        for p in ss:
+            if sf and abs(sf - p["check_in_date"]) <= m:
+                return True
+            if st and abs(st - p["check_out_date"]) <= m:
+                return True
+        return False
 
-    if len(ss) == 1:                                   # one period: every request after discharge is its request
+    # requests filed BEFORE the oldest recorded discharge (inside the margin) must be confirmed by SMC's own stay dates
+    cands: List[dict] = []
+    for r in inside:
+        rd = r.get("request_date")
+        if rd and rd < oldest_out:
+            days_before = (oldest_out - rd).days
+            ok = agrees_with_a_period(r)
+            if ok is None:
+                add_note(ss[0]["admission_id"],
+                         f"decree request {r['request_number']} was filed {days_before} day(s) before the recorded discharge and its SMC stay dates "
+                         f"could not be read - not counted")
+                continue
+            if not ok:
+                continue                    # another ICU stay of the same patient: not this one
+            r = dict(r, _early_days=days_before)
+        cands.append(r)
+
+    def stay_notes(stay, reqs_):
+        by_dates: Dict[tuple, List[str]] = {}
+        for r in reqs_:
+            sf, st = r.get("smc_stay_from"), r.get("smc_stay_to")
+            if (sf and sf != stay["check_in_date"]) or (st and st != stay["check_out_date"]):
+                by_dates.setdefault((sf, st), []).append(r["request_number"])
+        for (sf, st), nums in sorted(by_dates.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+            din = f"{abs((sf - stay['check_in_date']).days)} day(s) apart at admission" if sf else "admission unknown"
+            dout = f"{abs((st - stay['check_out_date']).days)} day(s) apart at discharge" if st else "discharge unknown"
+            add_note(stay["admission_id"],
+                     f"different registered stay at Care Egypt: decree request {', '.join(nums)} carries SMC stay {sf or '?'} to {st or '?'} "
+                     f"while the admission module carries {stay['check_in_date']} to {stay['check_out_date']} ({din}, {dout})")
+        early: Dict[int, List[str]] = {}
+        for r in reqs_:
+            if r.get("_early_days") is not None:
+                early.setdefault(r["_early_days"], []).append(r["request_number"])
+        for k, nums in sorted(early.items()):
+            add_note(stay["admission_id"],
+                     f"decree request {', '.join(nums)} was filed {k} day(s) before the recorded discharge but within the {margin}-day margin "
+                     f"and is tracked as part of this stay")
+
+    if len(ss) == 1:                                   # one period: every request after discharge (or confirmed inside the margin) is its request
         for r in cands:
             result[r["request_number"]] = ss[0]["admission_id"]
-        mismatch_notes(ss[0], cands)
+        stay_notes(ss[0], cands)
         return result, notes
 
     # ---- several periods ------------------------------------------------
-    tol = SMC_DATE_TOLERANCE_DAYS
-    for a_, b_ in zip(ss, ss[1:]):
-        if (b_["check_in_date"] - a_["check_out_date"]).days < TIGHT_GAP_DAYS:
-            tol = SMC_DATE_TOLERANCE_TIGHT_DAYS
-            break
+    tol = cluster_tolerance(ss)
     dated = sorted([r for r in cands if r.get("smc_stay_from")],
                    key=lambda r: (r["smc_stay_from"], r.get("request_date") or date.min))
     clusters: List[dict] = []
@@ -512,8 +585,11 @@ def match_requests_to_stays(requests: List[dict], stays: List[dict]) -> Tuple[Di
 
     def cost(c, st):
         d = abs((c["anchor"] - st["check_in_date"]).days)
+        outs = [x["smc_stay_to"] for x in c["reqs"] if x.get("smc_stay_to")]
+        if outs:                                         # the discharge date SMC holds may fit when its admission date does not
+            d = min(d, min(abs((o - st["check_out_date"]).days) for o in outs))
         first_req = min((x.get("request_date") or date.max) for x in c["reqs"])
-        if first_req < st["check_out_date"]:            # filed before that period even ended: unlikely pairing
+        if first_req < st["check_out_date"] - timedelta(days=margin):     # filed long before that period even ended: unlikely pairing
             d += 1000
         return d
 
@@ -528,15 +604,20 @@ def match_requests_to_stays(requests: List[dict], stays: List[dict]) -> Tuple[Di
             chosen = [min(range(m), key=lambda j: (cost(c, ss[j]), -j)) for c in clusters]
             add_note(ss[-1]["admission_id"],
                      f"SMC holds {n} different admission dates for ICU requests but the admission module holds only {m} period(s)")
+    by_stay: Dict[int, List[dict]] = {}
     for c, j in zip(clusters, chosen):
         for r in c["reqs"]:
             result[r["request_number"]] = ss[j]["admission_id"]
-        mismatch_notes(ss[j], c["reqs"])
+            by_stay.setdefault(j, []).append(r)
     for r in cands:                                      # requests without an SMC admission date: by filing date
         if r.get("smc_stay_from"):
             continue
-        before = [st for st in ss if r.get("request_date") and st["check_out_date"] <= r["request_date"]]
-        result[r["request_number"]] = (before[-1] if before else ss[0])["admission_id"]
+        before = [st for st in ss if r.get("request_date") and st["check_out_date"] - timedelta(days=margin) <= r["request_date"]]
+        j = ss.index(before[-1] if before else ss[0])
+        result[r["request_number"]] = ss[j]["admission_id"]
+        by_stay.setdefault(j, []).append(r)
+    for j, rs in by_stay.items():
+        stay_notes(ss[j], rs)
     return result, notes
 
 
@@ -1159,9 +1240,8 @@ def run():
     for s in all_stays:
         if s["patient_nid"] in tracked_nids:
             nid_stays.setdefault(s["patient_nid"], []).append(s)
-    # requests are only looked at from the patient's OLDEST period discharge onward
-    gate_by_nid = {n: sorted(v, key=lambda x: (x["check_in_date"], x["check_out_date"]))[0]["check_out_date"]
-                   for n, v in nid_stays.items()}
+    # requests are only looked at from the patient's OLDEST period discharge MINUS the margin onward (30 days for one period, 10 for several)
+    gate_by_nid = {n: request_gate(v) for n, v in nid_stays.items()}
     log.info(f"{len(stays)} qualifying ICU stay(s) discharged on/after {TRACK_FROM}")
     if not stays:
         upsert_uniform(RUNS_TABLE, [{"started_at": started, "finished_at": now_iso(), "ok": True,
@@ -1259,6 +1339,8 @@ def run():
             ctx = nid_stays.get(nid) or mine
             from_d = min(s["check_in_date"] for s in ctx) - timedelta(days=REQUEST_LOOKBACK_DAYS)
             gate = gate_by_nid.get(nid)
+            if gate:
+                from_d = min(from_d, gate)          # the margin can reach further back than check-in minus the lookback (short stays)
             listing, filt_ids = fetch_icu_request_list(sess_a, nid, from_d, today + timedelta(days=1))
             list_sizes[nid] = None if listing is None else len(listing)
             if listing is None:
@@ -1268,7 +1350,7 @@ def run():
             for item in listing:
                 num = item["request_number"]
                 if gate and item["request_date"] and item["request_date"] < gate:
-                    continue            # filed before the patient's oldest ICU discharge: cannot be the decree request
+                    continue            # filed before (oldest ICU discharge - margin): cannot be the decree request
                 row = reqs.get(num) or {"request_number": num, "patient_nid": nid, "admission_id": None,
                                         "procid": None, "is_icu": None, "facility": None, "smc_stay_from": None,
                                         "smc_stay_to": None, "decree_number": None, "letter_date": None,
@@ -1365,7 +1447,7 @@ def run():
         for adm, texts in notes.items():
             if adm in scope_ids:
                 match_notes.setdefault(adm, []).extend(texts)
-    # which requests are relevant (filed on/after the patient's oldest ICU discharge) - for the end-of-run report
+    # which requests are relevant (filed on/after the patient's oldest ICU discharge minus the margin) - for the end-of-run report
     for r in reqs.values():
         g = gate_by_nid.get(r["patient_nid"])
         r["_relevant"] = bool(g is None or not r.get("request_date") or r["request_date"] >= g)
@@ -1792,16 +1874,17 @@ def _selftest_full():
     #  8a) ONE period, SMC admission date 2 days off (the old "not found" bug) -> caught, with a note
     one = [S(1, D(2026, 10, 4), D(2026, 10, 9))]
     m, nt = match_requests_to_stays([R("a", D(2026, 10, 13), D(2026, 10, 2))], one)
-    assert m == {"a": 1} and "carrying admission date 2026-10-02" in nt[1][0] and "2026-10-04" in nt[1][0], (m, nt)
+    assert m == {"a": 1} and "different registered stay at Care Egypt" in nt[1][0] and "2026-10-02" in nt[1][0] and "2026-10-04" in nt[1][0], (m, nt)
     #  8b) ONE period, SMC date 20 days off -> still the one we seek
     m, _ = match_requests_to_stays([R("a", D(2026, 10, 13), D(2026, 9, 14))], one)
     assert m == {"a": 1}, m
-    #  8c) ONE period, same date -> no note;  request filed BEFORE discharge -> ignored
+    #  8c) ONE period: a request filed 3 days BEFORE the recorded discharge is inside the 30-day margin and SMC's admission date equals the recorded one -> counted, with a note
     m, nt = match_requests_to_stays([R("a", D(2026, 10, 13), D(2026, 10, 4)), R("b", D(2026, 10, 6), D(2026, 10, 4))], one)
-    assert m == {"a": 1, "b": None} and not nt, (m, nt)
-    #  8d) no request after discharge -> nothing assigned (the only genuine "not found")
-    m, _ = match_requests_to_stays([R("b", D(2026, 10, 6), D(2026, 10, 4))], one)
-    assert m == {"b": None}
+    assert m == {"a": 1, "b": 1}, m
+    assert len(nt[1]) == 1 and "request b was filed 3 day(s) before the recorded discharge but within the 30-day margin" in nt[1][0], nt
+    #  8d) nothing inside the margin -> nothing assigned (the only genuine "not found")
+    m, _ = match_requests_to_stays([R("old", D(2026, 8, 25), D(2026, 8, 20))], one)
+    assert m == {"old": None}, m
     #  8e) TWO periods, both SMC dates drift by 2 days
     two = [S(1, D(2026, 9, 1), D(2026, 9, 5)), S(2, D(2026, 10, 4), D(2026, 10, 9))]
     m, _ = match_requests_to_stays([R("x", D(2026, 10, 13), D(2026, 10, 6)), R("y", D(2026, 9, 9), D(2026, 8, 30))], two)
@@ -1823,6 +1906,40 @@ def _selftest_full():
     four = three + [S(4, D(2026, 9, 25), D(2026, 9, 30))]
     m, _ = match_requests_to_stays([R("a", D(2026, 9, 8), D(2026, 9, 1)), R("d", D(2026, 10, 3), D(2026, 9, 26))], four)
     assert m == {"a": 1, "d": 4}, m
+    #  8k) ONE period, margin 30 days: filed 29 days before discharge counts, 31 days does not
+    m, _ = match_requests_to_stays([R("in", D(2026, 9, 10), D(2026, 10, 4)), R("out", D(2026, 9, 8), D(2026, 10, 4))], one)
+    assert m == {"in": 1, "out": None}, m
+    #  8l) ONE period, filed inside the margin but SMC holds a stay ~60 days away = ANOTHER ICU stay of the same patient -> not counted
+    m, nt = match_requests_to_stays([R("x", D(2026, 10, 1), D(2026, 8, 1))], one)
+    assert m == {"x": None} and not nt, (m, nt)
+    m, _ = match_requests_to_stays([dict(R("x", D(2026, 10, 1), D(2026, 8, 1)), smc_stay_to=D(2026, 8, 6))], one)
+    assert m == {"x": None}
+    #  8m) ONE period, filed inside the margin, SMC admission 20 days off but SMC discharge agrees -> counted; "different registered stay" note shows both ranges
+    m, nt = match_requests_to_stays([dict(R("y", D(2026, 10, 3), D(2026, 9, 14)), smc_stay_to=D(2026, 10, 9))], one)
+    assert m == {"y": 1} and any("different registered stay at Care Egypt: decree request y carries SMC stay 2026-09-14 to 2026-10-09" in t for t in nt[1]), (m, nt)
+    #  8n) ONE period, filed inside the margin, SMC stay dates unreadable -> cannot be confirmed: not counted, a note says why
+    m, nt = match_requests_to_stays([R("z", D(2026, 10, 1), None)], one)
+    assert m == {"z": None} and "SMC stay dates could not be read - not counted" in nt[1][0], (m, nt)
+    #  8o) filed AFTER discharge keeps the old rule (belongs to the single stay whatever SMC says); the discharge difference is reported
+    m, nt = match_requests_to_stays([dict(R("l", D(2026, 10, 20), D(2026, 10, 4)), smc_stay_to=D(2026, 10, 15))], one)
+    assert m == {"l": 1} and "(0 day(s) apart at admission, 6 day(s) apart at discharge)" in nt[1][0], (m, nt)
+    #  8p) TWO periods, margin 10 days: SMC admission dates 8 days off on both sides still match in order (they did not with +-2)
+    two = [S(1, D(2026, 9, 1), D(2026, 9, 5)), S(2, D(2026, 10, 4), D(2026, 10, 9))]
+    m, _ = match_requests_to_stays([R("p", D(2026, 9, 12), D(2026, 8, 24)), R("q", D(2026, 10, 16), D(2026, 10, 12))], two)
+    assert m == {"p": 1, "q": 2}, m
+    #  8q) TWO periods: filed 6 days before the OLDEST recorded discharge is inside the 10-day margin (SMC admission agrees); 15 days before is not
+    m, _ = match_requests_to_stays([R("e1", D(2026, 8, 30), D(2026, 9, 1)), R("e2", D(2026, 8, 21), D(2026, 9, 1))], two)
+    assert m == {"e1": 1, "e2": None}, m
+    #  8r) TWO periods, SMC admission 11 days off (beyond the margin) but the SMC discharge equals the second period's -> matched through the discharge date
+    m, _ = match_requests_to_stays([dict(R("d", D(2026, 10, 12), D(2026, 9, 23)), smc_stay_to=D(2026, 10, 9)), R("c", D(2026, 9, 9), D(2026, 9, 1))], two)
+    assert m == {"d": 2, "c": 1}, m
+    #  8s) the grouping tolerance never lets two periods merge
+    assert cluster_tolerance([S(1, D(2026, 9, 1), D(2026, 9, 4)), S(2, D(2026, 9, 9), D(2026, 9, 12))]) == 3     # admissions 8 days apart -> 3
+    assert cluster_tolerance(two) == 10 and cluster_tolerance(three) == 1                                         # far apart -> 10; periods < 3 days apart -> 1
+    assert request_gate(one) == D(2026, 9, 9) and request_gate(two) == D(2026, 8, 26) and request_gate([]) is None
+    #  8t) TWO periods, request without an SMC admission date filed 4 days before the second discharge goes to the second period (inside the margin)
+    m, _ = match_requests_to_stays([R("n", D(2026, 10, 5), None)], two)
+    assert m == {"n": 2}, m
     #  8j) facility rule
     assert facility_ok(" جوستاف روسي انترناشيونال - مصر (EPE) *") and not facility_ok("مستشفى آخر")
     # 9) status buckets
