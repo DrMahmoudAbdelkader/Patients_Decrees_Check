@@ -1705,7 +1705,12 @@ def run():
                 "details_checked_at", "receipts_total", "receipts_count", "receipts_checked_at"] \
         + (["value_left", "value_left_checked_at"] if value_left_col else []) \
         + (["unreachable", "unreachable_reason", "unreachable_since", "unreachable_checked_at"] if unreachable_col else [])
-    upsert_uniform(DECREES_TABLE, [{k: decs[n].get(k) for k in dec_cols} for n in dec_dirty], "decree_number")
+    def _dec_row(n):
+        row = {k: decs[n].get(k) for k in dec_cols}
+        if unreachable_col and row.get("unreachable") is None:
+            row["unreachable"] = False             # NOT NULL column: a decree whose reachability was not read this run (e.g. first sight) is "reachable"
+        return row
+    upsert_uniform(DECREES_TABLE, [_dec_row(n) for n in dec_dirty], "decree_number")
     rec_cols = ["receipt_id", "decree_number", "admission_id", "registered_on", "registered_at_local", "value",
                 "status_code", "status_text", "counted"]
     upsert_uniform(RECEIPTS_TABLE, [{k: recs[n].get(k) for k in rec_cols} for n in rec_dirty], "receipt_id")
