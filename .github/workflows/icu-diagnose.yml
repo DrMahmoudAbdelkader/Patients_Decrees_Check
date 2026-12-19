@@ -1,0 +1,39 @@
+name: ICU diagnose one patient (read-only)
+
+# Explains, for ONE national id, which SMC requests the ICU tracker counts or ignores and why. Writes nothing to the database.
+# Put in .github/workflows/ of Patients_Decrees_Check, then Actions -> "ICU diagnose one patient" -> Run workflow -> enter the national id.
+on:
+  workflow_dispatch:
+    inputs:
+      nid:
+        description: 'Patient national id'
+        required: true
+
+concurrency:
+  group: icu-diagnose
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install requests beautifulsoup4 tzdata
+      - name: Diagnose
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SMC_USERNAME: ${{ secrets.SMC_USERNAME }}
+          SMC_PASSWORD: ${{ secrets.SMC_PASSWORD }}
+          SMC_USERNAME_2: ${{ secrets.SMC_USERNAME_2 }}
+          SMC_PASSWORD_2: ${{ secrets.SMC_PASSWORD_2 }}
+          ICU_TRACK_FROM: '2026-07-01'
+          NID: ${{ github.event.inputs.nid }}
+        run: |
+          python icu_billing_tracker.py --diagnose "$NID" 2>&1 | tee diagnose.txt
+          { echo '### ICU diagnosis'; echo '```'; grep -v -E "^[0-9-]+ [0-9:,]+ - (INFO|WARNING)" diagnose.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
