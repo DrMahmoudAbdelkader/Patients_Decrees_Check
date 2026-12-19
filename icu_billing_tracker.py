@@ -43,6 +43,12 @@ HOW A DECREE REQUEST IS MATCHED TO A STAY (match_requests_to_stays):
     (at most half the gap between their admissions; 1 day when two periods are less than 3 days apart).
     A group is compared with a period by its admission date OR its discharge date, whichever fits better.
 
+  * ONE STAY WHATEVER THE ADMISSION MODULE LISTED (merge_by_smc_stay): when the requests carry one SMC stay (admission + discharge date)
+    that covers several recorded ICU periods (e.g. #390 12-14 Sep category 2 + #400 15-20 Sep category 4 vs SMC 13-21 Sep), those
+    periods are ONE stay for matching. The requests go to the tracked (state fund) period; the other periods are NOT tracked and never
+    enter the module. A note stores the SMC stay length against the recorded one ("SMC length differs by N day(s)").
+    Two TRACKED periods are never joined.
+
 Everything the module shows comes from this script's evaluate_stay(); the
 module only displays it and writes supervisor overrides (manual_*, excuse_*).
 
@@ -89,6 +95,8 @@ STAY_MATCH_TOLERANCE_DAYS = int(os.environ.get("STAY_MATCH_TOLERANCE_DAYS", "2")
 ICU_FACILITY_KEYWORD = os.environ.get("ICU_FACILITY_KEYWORD", "جوستاف")               # only requests of this facility count
 SMC_DATE_TOLERANCE_DAYS = int(os.environ.get("SMC_DATE_TOLERANCE_DAYS", "2"))          # grouping of SMC admission dates
 SMC_DATE_TOLERANCE_TIGHT_DAYS = int(os.environ.get("SMC_DATE_TOLERANCE_TIGHT_DAYS", "1"))
+SMC_SPAN_SLACK_DAYS = int(os.environ.get("ICU_SMC_SPAN_SLACK_DAYS", "1"))             # a recorded period lies inside an SMC stay when it overlaps it within this slack
+SMC_SPAN_MAX_DAYS = int(os.environ.get("ICU_SMC_SPAN_MAX_DAYS", "120"))               # an SMC stay longer than this is not trusted to join recorded periods
 TIGHT_GAP_DAYS = int(os.environ.get("TIGHT_GAP_DAYS", "3"))                           # periods closer than this -> tight tolerance
 SINGLE_STAY_MARGIN_DAYS = int(os.environ.get("ICU_SINGLE_STAY_MARGIN_DAYS", "30"))    # one recorded ICU period: SMC dates may differ by up to this
 MULTI_STAY_MARGIN_DAYS = int(os.environ.get("ICU_MULTI_STAY_MARGIN_DAYS", "10"))      # several recorded periods
@@ -482,7 +490,71 @@ def request_gate(stays: List[dict]) -> Optional[date]:
     """requests filed before this day are never looked at: the patient's oldest recorded ICU discharge minus the margin"""
     if not stays:
         return None
-    return min(s["check_out_date"] for s in stays) - timedelta(days=stay_margin(len(stays)))
+    return min(s["check_out_date"] for s in stays) - timedelta(days=stay_margin(len(contiguous_groups(stays))))
+
+
+def contiguous_groups(stays: List[dict]) -> List[List[dict]]:
+    """recorded periods that follow each other without a gap (next admission on/after the previous discharge, at most 1 day later)
+    - one continuous ICU presence. Used only to WIDEN the request window; the pairing itself needs SMC's own dates (merge_by_smc_stay)."""
+    ss = sorted(stays, key=lambda s: (s["check_in_date"], s["check_out_date"]))
+    groups: List[List[dict]] = []
+    for s_ in ss:
+        if groups and (s_["check_in_date"] - max(x["check_out_date"] for x in groups[-1])).days <= 1:
+            groups[-1].append(s_)
+        else:
+            groups.append([s_])
+    return groups
+
+
+def merge_by_smc_stay(ss: List[dict], requests: List[dict]) -> Tuple[List[dict], List[dict]]:
+    """ONE ICU STAY WHATEVER THE ADMISSION MODULE LISTED: when the decree requests carry one SMC stay (admission AND discharge date) that
+    covers several recorded ICU periods, those periods are ONE stay for request matching - the app may have split it (a category change,
+    a transfer, a re-entry). The requests belong to the TRACKED (state fund) period, the latest one; the other periods are not tracked and
+    are never pulled into the module. If two TRACKED periods would be joined they stay separate (two billable stays).
+    -> (stays to match against, one dict per merge: {rep, members, smc_from, smc_to})"""
+    n = len(ss)
+    if n < 2:
+        return ss, []
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]; i = parent[i]
+        return i
+    tracked = lambda i: ss[i].get("tracked", True)
+    spans: Dict[frozenset, tuple] = {}
+    slack = timedelta(days=SMC_SPAN_SLACK_DAYS)
+    for r in requests:
+        sf, st = r.get("smc_stay_from"), r.get("smc_stay_to")
+        if not (sf and st) or st < sf or (st - sf).days > SMC_SPAN_MAX_DAYS:
+            continue                                     # open / unreadable SMC stay: cannot prove that it covers several periods
+        inside = [i for i, p in enumerate(ss) if p["check_out_date"] >= sf - slack and p["check_in_date"] <= st + slack]
+        if len(inside) < 2:
+            continue
+        roots = {find(i) for i in inside}
+        if sum(1 for rt in roots for i in range(n) if find(i) == rt and tracked(i)) > 1:
+            continue                                     # would join two tracked periods
+        base = min(roots)
+        for rt in roots:
+            parent[rt] = base
+        spans[frozenset(inside)] = (sf, st)
+    groups: Dict[int, List[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    out: List[dict] = []
+    merges: List[dict] = []
+    for idxs in sorted(groups.values(), key=lambda g: g[0]):
+        if len(idxs) == 1:
+            out.append(ss[idxs[0]]); continue
+        members = [ss[i] for i in idxs]
+        trk = [m for m in members if m.get("tracked", True)]
+        rep = max(trk or members, key=lambda m: (m["check_out_date"], m["admission_id"]))
+        sm = [v for k, v in spans.items() if k & set(idxs)]
+        merged = dict(rep, check_in_date=min(m["check_in_date"] for m in members), check_out_date=max(m["check_out_date"] for m in members),
+                      _members=members)
+        out.append(merged)
+        merges.append({"rep": rep["admission_id"], "members": members, "smc_from": min(v[0] for v in sm), "smc_to": max(v[1] for v in sm)})
+    return sorted(out, key=lambda s: (s["check_in_date"], s["check_out_date"])), merges
 
 
 def cluster_tolerance(ss: List[dict]) -> int:
@@ -505,10 +577,11 @@ def match_requests_to_stays(requests: List[dict], stays: List[dict]) -> Tuple[Di
     notes: Dict[int, List[str]] = {}
     if not stays:
         return result, notes
-    ss = sorted(stays, key=lambda s: (s["check_in_date"], s["check_out_date"]))
+    raw = sorted(stays, key=lambda s: (s["check_in_date"], s["check_out_date"]))
+    gate = request_gate(raw)
+    ss, merges = merge_by_smc_stay(raw, requests)          # recorded periods that SMC holds as ONE stay count as one
     margin = stay_margin(len(ss))
     oldest_out = ss[0]["check_out_date"]
-    gate = request_gate(ss)
     inside = [r for r in requests if not r.get("request_date") or r["request_date"] >= gate]
 
     def add_note(adm, text):
@@ -566,10 +639,22 @@ def match_requests_to_stays(requests: List[dict], stays: List[dict]) -> Tuple[Di
                      f"decree request {', '.join(nums)} was filed {k} day(s) before the recorded discharge but within the {margin}-day margin "
                      f"and is tracked as part of this stay")
 
+    def merge_notes():
+        for mg in merges:
+            mem = sorted(mg["members"], key=lambda m: m["check_in_date"])
+            rec_days = (max(m["check_out_date"] for m in mem) - min(m["check_in_date"] for m in mem)).days
+            smc_days = (mg["smc_to"] - mg["smc_from"]).days
+            listed = " + ".join(f"#{m['admission_id']} ({m['check_in_date']} to {m['check_out_date']})" for m in mem)
+            add_note(mg["rep"], f"ONE ICU stay: SMC holds {mg['smc_from']} to {mg['smc_to']} ({smc_days} day(s)) for the decree requests, while the "
+                                f"admission module lists {len(mem)} periods {listed} ({rec_days} day(s) altogether, "
+                                f"{'same length' if rec_days == smc_days else f'SMC length differs by {abs(smc_days - rec_days)} day(s)'}); "
+                                f"the requests are tracked under stay #{mg['rep']} and the other period(s) are not tracked")
+
     if len(ss) == 1:                                   # one period: every request after discharge (or confirmed inside the margin) is its request
         for r in cands:
             result[r["request_number"]] = ss[0]["admission_id"]
         stay_notes(ss[0], cands)
+        merge_notes()
         return result, notes
 
     # ---- several periods ------------------------------------------------
@@ -618,6 +703,7 @@ def match_requests_to_stays(requests: List[dict], stays: List[dict]) -> Tuple[Di
         by_stay.setdefault(j, []).append(r)
     for j, rs in by_stay.items():
         stay_notes(ss[j], rs)
+    merge_notes()
     return result, notes
 
 
@@ -1227,6 +1313,9 @@ def run():
     scope = [s for s in all_stays if s["in_scope"]]
     attach_bills(scope)
     stays = [s for s in scope if qualifies(s)]
+    _tracked_ids = {s["admission_id"] for s in stays}
+    for s in all_stays:
+        s["tracked"] = s["admission_id"] in _tracked_ids          # lets the matcher prefer the state-fund period when SMC holds several periods as one stay
     log.info(f"{len(scope)} ICU stay(s) discharged since {TRACK_FROM}: {len(stays)} are financial category {FIN_CATEGORY_ID} (tracked), "
              f"{len(scope) - len(stays)} are other / unset categories (not tracked)")
     if SHARD_TOTAL > 1:
@@ -1940,6 +2029,33 @@ def _selftest_full():
     #  8t) TWO periods, request without an SMC admission date filed 4 days before the second discharge goes to the second period (inside the margin)
     m, _ = match_requests_to_stays([R("n", D(2026, 10, 5), None)], two)
     assert m == {"n": 2}, m
+    #  8v) ONE STAY WHATEVER THE ADMISSION MODULE LISTED (the real case): #390 12-14 Sep (category 2, not tracked) + #400 15-20 Sep (tracked);
+    #      SMC holds ONE stay 13-21 Sep for all five requests -> they all go to the tracked #400, with a note about the different length
+    st2 = [dict(S(390, D(2026, 9, 12), D(2026, 9, 14)), tracked=False), dict(S(400, D(2026, 9, 15), D(2026, 9, 20)), tracked=True)]
+    mk = lambda n, rd, sf, to: dict(R(n, rd, sf), smc_stay_to=to)
+    reqs8 = [mk("r1", D(2026, 10, 7), D(2026, 9, 13), None), mk("r2", D(2026, 10, 26), D(2026, 9, 13), D(2026, 9, 21)),
+             mk("r3", D(2026, 11, 9), D(2026, 9, 13), D(2026, 9, 21)), mk("r4", D(2026, 11, 19), D(2026, 9, 13), D(2026, 9, 21))]
+    m, nt = match_requests_to_stays(reqs8, st2)
+    assert m == {"r1": 400, "r2": 400, "r3": 400, "r4": 400}, m
+    assert 390 not in nt and any("ONE ICU stay" in t and "#390" in t and "#400" in t and "same length" in t for t in nt[400]), nt
+    #  8w) the same stays, but the earlier period is the tracked one and the later is not -> the requests go to the tracked (earlier) one
+    m, nt = match_requests_to_stays(reqs8[1:], [dict(st2[0], tracked=True), dict(st2[1], tracked=False)])
+    assert set(m.values()) == {390}, m
+    #  8x) SMC's stay has no discharge date (still open / unreadable) -> nothing proves it covers both periods -> old behaviour (nearest admission)
+    m, _ = match_requests_to_stays([mk("q", D(2026, 10, 7), D(2026, 9, 13), None)], st2)
+    assert m["q"] is not None
+    #  8y) two TRACKED periods are never joined, even when one SMC stay covers both
+    both = [dict(st2[0], tracked=True), dict(st2[1], tracked=True)]
+    m, nt = match_requests_to_stays(reqs8[1:], both)
+    assert not any("ONE ICU stay" in t for ts in nt.values() for t in ts), nt
+    #  8z) an SMC stay that covers only ONE of two recorded periods (the other is a different stay weeks later) does not merge anything
+    far = [dict(S(1, D(2026, 8, 1), D(2026, 8, 6)), tracked=True), dict(S(2, D(2026, 10, 1), D(2026, 10, 6)), tracked=False)]
+    m, nt = match_requests_to_stays([mk("f", D(2026, 8, 9), D(2026, 7, 30), D(2026, 8, 7))], far)
+    assert m == {"f": 1} and "ONE ICU stay" not in " ".join(nt.get(1, [])), (m, nt)
+    #  contiguous recorded periods widen the request window (one continuous ICU presence -> 30-day margin)
+    assert request_gate(st2) == D(2026, 9, 14) - timedelta(days=30), request_gate(st2)
+    ex = explain_requests(st2, [dict(mk("r2", D(2026, 10, 26), D(2026, 9, 13), D(2026, 9, 21)), procid="12", facility="جوستاف روسي")])
+    assert ex[0]["verdict"].startswith("COUNTED -> stay #400") and any("ONE ICU stay" in r["verdict"] for r in ex[1:]), ex
     #  8u) explain_requests: the three typical reasons a request does not show up
     ex = explain_requests(one, [
         {"request_number": "a", "request_date": D(2026, 10, 3), "procid": "12", "facility": "جوستاف روسي", "smc_stay_from": D(2026, 9, 20), "smc_stay_to": D(2026, 10, 9)},
@@ -2088,6 +2204,8 @@ def diagnose(nid: str) -> int:
               f"- the tracker has nothing to attach SMC requests to. Check the admission module (department, discharge date).")
         return 0
     attach_bills([s for s in mine if s["in_scope"]])
+    for s in mine:
+        s["tracked"] = bool(s["in_scope"] and qualifies(s))
     print("\nrecorded ICU periods the tracker sees:")
     for s in sorted(mine, key=lambda x: x["check_in_date"]):
         why = []
