@@ -1940,6 +1940,17 @@ def _selftest_full():
     #  8t) TWO periods, request without an SMC admission date filed 4 days before the second discharge goes to the second period (inside the margin)
     m, _ = match_requests_to_stays([R("n", D(2026, 10, 5), None)], two)
     assert m == {"n": 2}, m
+    #  8u) explain_requests: the three typical reasons a request does not show up
+    ex = explain_requests(one, [
+        {"request_number": "a", "request_date": D(2026, 10, 3), "procid": "12", "facility": "جوستاف روسي", "smc_stay_from": D(2026, 9, 20), "smc_stay_to": D(2026, 10, 9)},
+        {"request_number": "b", "request_date": D(2026, 10, 1), "procid": "12", "facility": "جوستاف روسي", "smc_stay_from": D(2026, 7, 1), "smc_stay_to": D(2026, 7, 6)},
+        {"request_number": "c", "request_date": D(2026, 8, 1), "procid": "12", "facility": "جوستاف روسي", "smc_stay_from": None, "smc_stay_to": None},
+        {"request_number": "d", "request_date": D(2026, 10, 12), "procid": "5", "facility": "جوستاف روسي"},
+        {"request_number": "e", "request_date": D(2026, 10, 12), "procid": "12", "facility": "مستشفى آخر"}])
+    v = {r["request_number"]: r["verdict"] for r in ex if r["request_number"]}
+    assert v["a"].startswith("COUNTED -> stay #1") and "another ICU stay" in v["b"] and "before the window start 2026-09-09" in v["c"], v
+    assert "not an ICU procedure" in v["d"] and "is not 'جوستاف'" in v["e"], v
+    assert any(r["verdict"].startswith("NOTE for stay #1") for r in ex)
     #  8j) facility rule
     assert facility_ok(" جوستاف روسي انترناشيونال - مصر (EPE) *") and not facility_ok("مستشفى آخر")
     # 9) status buckets
@@ -1995,10 +2006,131 @@ def _selftest_full():
     return True
 
 
+# =====================================================================
+# --diagnose <national id> : read-only explanation for ONE patient (writes nothing)
+# =====================================================================
+def explain_requests(stays: List[dict], reqs: List[dict]) -> List[dict]:
+    """Why every SMC request of one patient was counted / ignored. stays = the patient's recorded ICU periods;
+    reqs need request_number, request_date, procid, facility, smc_stay_from, smc_stay_to. Pure (tested offline)."""
+    out: List[dict] = []
+    ss = sorted(stays, key=lambda s: (s["check_in_date"], s["check_out_date"]))
+    gate = request_gate(ss)
+    margin = stay_margin(len(ss)) if ss else 0
+    icu = []
+    for r in reqs:
+        row = {"request_number": r["request_number"], "request_date": r.get("request_date"), "status": r.get("status_text"),
+               "procid": r.get("procid"), "facility": r.get("facility") or r.get("list_facility"),
+               "smc_from": r.get("smc_stay_from"), "smc_to": r.get("smc_stay_to"), "assigned": None, "verdict": ""}
+        if r.get("procid") is None:
+            row["verdict"] = "Details page not read - cannot tell whether it is an ICU request"
+        elif r["procid"] not in ICU_PROC_IDS:
+            row["verdict"] = f"ignored: procedure {r['procid']} is not an ICU procedure ({', '.join(sorted(ICU_PROC_IDS))})"
+        elif not facility_ok(r.get("facility")):
+            row["verdict"] = f"ignored: facility '{r.get('facility')}' is not '{ICU_FACILITY_KEYWORD}'"
+        elif not ss:
+            row["verdict"] = "ICU request, but the patient has no recorded ICU period in the tracked window"
+        elif r.get("request_date") and gate and r["request_date"] < gate:
+            row["verdict"] = (f"ignored: filed {(gate - r['request_date']).days} day(s) before the window start {gate} "
+                              f"(oldest recorded discharge {ss[0]['check_out_date']} minus the {margin}-day margin)")
+        else:
+            row["verdict"] = "ICU request inside the window"; icu.append(r)
+        out.append(row)
+    if icu:
+        mapping, notes = match_requests_to_stays([dict(r, is_icu=True) for r in icu], ss)
+        oldest_out = ss[0]["check_out_date"]
+        for row in out:
+            if row["verdict"] != "ICU request inside the window":
+                continue
+            adm = mapping.get(row["request_number"])
+            if adm is not None:
+                st = next(x for x in ss if x["admission_id"] == adm)
+                row["assigned"] = adm
+                row["verdict"] = f"COUNTED -> stay #{adm} ({st['check_in_date']} to {st['check_out_date']})"
+            else:
+                rd, sf, st_ = row["request_date"], row["smc_from"], row["smc_to"]
+                if rd and rd < oldest_out and not sf and not st_:
+                    row["verdict"] = (f"NOT counted: filed {(oldest_out - rd).days} day(s) before the recorded discharge and SMC's stay dates "
+                                      f"could not be read, so it cannot be confirmed")
+                elif rd and rd < oldest_out:
+                    row["verdict"] = (f"NOT counted: filed {(oldest_out - rd).days} day(s) before the recorded discharge and SMC's stay "
+                                      f"{sf or '?'} to {st_ or '?'} is more than {margin} day(s) from every recorded admission / discharge "
+                                      f"(looks like another ICU stay)")
+                else:
+                    row["verdict"] = "NOT counted: could not be paired with a recorded period"
+        for adm, texts in notes.items():
+            for t in texts:
+                out.append({"request_number": "", "request_date": None, "status": "", "procid": None, "facility": None, "smc_from": None,
+                            "smc_to": None, "assigned": adm, "verdict": f"NOTE for stay #{adm}: {t}"})
+    return out
+
+
+def diagnose(nid: str) -> int:
+    import supabase_client as sb
+    nid = digits(nid)
+    today = today_cairo()
+    print(f"\n=== ICU diagnosis for national id {nid} (read-only) ===")
+    print(f"tracking window: ICU stays discharged on/after {TRACK_FROM}; tracked category id = {FIN_CATEGORY_ID}; "
+          f"margins: {SINGLE_STAY_MARGIN_DAYS} day(s) for one recorded period, {MULTI_STAY_MARGIN_DAYS} for several")
+    pats = sb.fetch_all("patients", "id,name,national_id", f"national_id=eq.{nid}")
+    if not pats:
+        print("RESULT: no patient with this national id in the patients table."); return 1
+    for pt in pats:
+        adm = sb.fetch_all("patient_admissions", "id,department_id,check_in_date,check_out_date,financial_category_id,departure_type",
+                           f"patient_id=eq.{pt['id']}&order=check_in_date.asc")
+        depts = {d["id"]: d.get("name_ar") for d in sb.fetch_all("departments", "id,name_ar")}
+        print(f"\npatient #{pt['id']}: {len(adm)} recorded admission(s) in all departments")
+        for a in adm:
+            mark = "  <- ICU" if (depts.get(a["department_id"]) or "").strip() == ICU_DEPARTMENT_NAME else ""
+            print(f"   adm #{a['id']}  {str(a['check_in_date'])[:10]} -> {str(a['check_out_date'])[:10]}  dept={depts.get(a['department_id'])}  category={a.get('financial_category_id')}{mark}")
+    mine = [s for s in load_icu_stays() if s["patient_nid"] == nid]
+    if not mine:
+        print(f"\nRESULT: no ICU-department stay discharged since {to_date(TRACK_FROM) - timedelta(days=ICU_CONTEXT_DAYS)} is recorded for this patient "
+              f"- the tracker has nothing to attach SMC requests to. Check the admission module (department, discharge date).")
+        return 0
+    attach_bills([s for s in mine if s["in_scope"]])
+    print("\nrecorded ICU periods the tracker sees:")
+    for s in sorted(mine, key=lambda x: x["check_in_date"]):
+        why = []
+        if not s["in_scope"]: why.append(f"discharge {s['check_out_date']} is before {TRACK_FROM}: context only, not tracked")
+        if s["in_scope"] and not qualifies(s): why.append(f"financial category is {s.get('financial_category_id') if s.get('financial_category_id') is not None else s.get('_bill_cat')} not {FIN_CATEGORY_ID}: NOT tracked")
+        print(f"   #{s['admission_id']}  {s['check_in_date']} -> {s['check_out_date']}  {'TRACKED' if (s['in_scope'] and qualifies(s)) else 'not tracked'}  {'; '.join(why)}")
+    gate = request_gate(mine)
+    print(f"request window starts {gate}  (oldest recorded discharge {min(s['check_out_date'] for s in mine)} minus {stay_margin(len(mine))} day(s))")
+    sess = smc.SMCSession(username=smc.USERNAME_2, password=smc.PASSWORD_2); sess._portal = "requests"
+    if not sess.login():
+        print("RESULT: requests-portal login failed (SMC_USERNAME_2 / SMC_PASSWORD_2)."); return 1
+    sess.session.get(f"{smc.BASE_URL}/smc/Requests", timeout=30)
+    from_d = min(min(s["check_in_date"] for s in mine) - timedelta(days=REQUEST_LOOKBACK_DAYS), gate)
+    listing, filt_ids = fetch_icu_request_list(sess, nid, from_d, today + timedelta(days=1))
+    if listing is None:
+        print("RESULT: the request list could not be read from SMC."); return 1
+    print(f"\nSMC returned {len(listing)} request(s) filed since {from_d} ({len(filt_ids)} flagged ICU by the procedure filter)")
+    reqs = []
+    for item in sorted(listing, key=lambda r: (r["request_date"] or date.min, r["request_number"])):
+        r = dict(item, procid=None, facility=None, smc_stay_from=None, smc_stay_to=None)
+        if not (item["request_date"] and item["request_date"] < gate):      # requests before the window need no Details read
+            det = fetch_request_details(sess, item["request_number"]); time.sleep(REQUEST_DELAY)
+            if det:
+                r.update(procid=det["procid"], facility=det.get("facility"), smc_stay_from=det["smc_stay_from"], smc_stay_to=det["smc_stay_to"])
+        else:
+            r["procid"] = next(iter(sorted(ICU_PROC_IDS))) if item["request_number"] in filt_ids else "-"
+            r["facility"] = item.get("list_facility")
+        reqs.append(r)
+    print(f"\n{'request':>10} {'filed':>10} {'proc':>5}  {'SMC stay':<23} verdict")
+    for row in explain_requests([s for s in mine], reqs):
+        stay = f"{row['smc_from'] or '?'}>{row['smc_to'] or '?'}" if (row['smc_from'] or row['smc_to']) else ""
+        print(f"{row['request_number']:>10} {str(row['request_date'] or ''):>10} {str(row['procid'] or ''):>5}  {stay:<23} {row['verdict']}")
+    print("\n(nothing was written; the daily run applies exactly this logic)")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--selftest", action="store_true", help="run offline logic tests and exit")
+    ap.add_argument("--diagnose", metavar="NATIONAL_ID", help="read-only: explain why each SMC request of ONE patient is counted or ignored")
     args = ap.parse_args()
+    if args.diagnose:
+        return diagnose(args.diagnose)
     if args.selftest:
         assert add_work_days(date(2026, 10, 5), 4) == date(2026, 10, 10)
         assert add_work_days(date(2026, 10, 8), 1) == date(2026, 10, 10)
