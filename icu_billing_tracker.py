@@ -647,7 +647,7 @@ def match_requests_to_stays(requests: List[dict], stays: List[dict]) -> Tuple[Di
             listed = " + ".join(f"#{m['admission_id']} ({m['check_in_date']} to {m['check_out_date']})" for m in mem)
             add_note(mg["rep"], f"ONE ICU stay: SMC holds {mg['smc_from']} to {mg['smc_to']} ({smc_days} day(s)) for the decree requests, while the "
                                 f"admission module lists {len(mem)} periods {listed} ({rec_days} day(s) altogether, "
-                                f"{'same length' if rec_days == smc_days else f'SMC length differs by {abs(smc_days - rec_days)} day(s)'}); "
+                                f"{'same length' if rec_days == smc_days else f'SMC length differs by {abs(smc_days - rec_days)} day(s)'}) - "
                                 f"the requests are tracked under stay #{mg['rep']} and the other period(s) are not tracked")
 
     if len(ss) == 1:                                   # one period: every request after discharge (or confirmed inside the margin) is its request
